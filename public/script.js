@@ -48,6 +48,10 @@ socket.on("timestamp-submitted", (data) => {
     }
 });
 
+socket.on("guess-submitted", (data)=> {
+    console.log("Player submitted a guess:", data.playerId);
+});
+
 const form = document.getElementById("capture-form");
 
 if (form) {
@@ -270,6 +274,9 @@ if (submitTimestampButton) {
         const timestamp = Number(timestampSlider.value);
 
         console.log("Selected timestamp:", timestamp);
+        const originalText = submitTimestampButton.textContent;
+        submitTimestampButton.disabled = true;
+        submitTimestampButton.textContent = "Capturing frame....(about 20s)";
 
     try {
         const response = await fetch(
@@ -297,6 +304,8 @@ if (submitTimestampButton) {
     } catch (error) {
         console.error("Timestamp submission error:", error);
         alert(error.message);
+        submitTimestampButton.disabled = false;
+        submitTimestampButton.textContent = originalText;
     }
     });
 }

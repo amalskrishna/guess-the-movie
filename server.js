@@ -2,6 +2,8 @@ const express = require("express");
 const { chromium } = require("playwright");
 const crypto = require("crypto");
 const http = require("http");
+const fs = require("fs");
+const path = require("path");
 const { Server } = require("socket.io");
 require("dotenv").config();
 const { GoogleGenAI } = require("@google/genai");
@@ -14,6 +16,7 @@ const server = http.createServer(app);
 const io = new Server(server);
 const PORT = 3000;
 const rooms = new Map();
+fs.mkdirSync(path.join(__dirname, "public", "frames"), {recursive: true});
 
 app.use(express.json());
 app.use(express.static("public"));
@@ -40,7 +43,7 @@ function timestampToSeconds(timestamp) {
 }
 
 // Reusable function to capture a movie frame
-async function captureMovieFrame(query, year, timestamp) {
+async function captureMovieFrame(query, year, timestamp, fileName = "captured-frame") {
     let browser;
 
     try {
@@ -48,7 +51,7 @@ async function captureMovieFrame(query, year, timestamp) {
 
         browser = await chromium.launch({
             channel: "chrome",
-            headless: true
+            headless: false
         });
 
         const context = await browser.newContext();
@@ -62,7 +65,6 @@ async function captureMovieFrame(query, year, timestamp) {
 
         // Close popup if one appears
         const closeButton = page.locator('button[aria-label="Close"]').first();
-        console.log(closeButton.count());
         //if (await closeButton.count() > 0) {
             await closeButton.click();
         //}
@@ -118,9 +120,29 @@ async function captureMovieFrame(query, year, timestamp) {
             video.currentTime = time;
         }, seconds);
 
+        console.log(`Video jumping to ${timestamp}...`);
+
+        // Wait until the video finishes seeking and has a frame available
+        await videoPlayer.evaluate(async (video) => {
+            await new Promise((resolve, reject) => {
+
+                if (!video.seeking && video.readyState >= 2) {
+                    resolve();
+                    return;
+                }
+
+                video.addEventListener("seeked", () => {
+                    if (video.readyState >= 2) {
+                        resolve();
+                    }
+                }, { once: true });
+
+                video.addEventListener("error", reject, { once: true });
+            });
+        });
+
         console.log(`Video jumped to ${timestamp}!`);
 
-        await page.waitForTimeout(2000);
 
         // Hide player controls
         await page.mouse.move(10, 10);
@@ -128,12 +150,12 @@ async function captureMovieFrame(query, year, timestamp) {
 
         // Capture frame
         await videoPlayer.screenshot({
-            path: "public/captured-frame.png"
+            path: path.join(__dirname, "public", "frames", `${fileName}.png`)
         });
 
         console.log("Screenshot captured!");
 
-        return "/captured-frame.png";
+        return `/frames/${fileName}.png`;
     }
     finally {
         if (browser) {
@@ -272,6 +294,15 @@ app.post("/api/generate-movies", async function (request, response) {
         });
 
         const movieList = JSON.parse(result.text);
+        // Randomize movie order
+        for (let i = movieList.movies.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+
+            [movieList.movies[i], movieList.movies[j]] =
+                [movieList.movies[j], movieList.movies[i]];
+        }
+
+        console.log(movieList);
 
         // Check that the movies property is an array
         if (!movieList.movies || !Array.isArray(movieList.movies)) {
@@ -597,21 +628,31 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
     }
     const currentMovie = room.movies[room.currentMovieIndex];
     console.log("Current movie:", currentMovie.title, currentMovie.year);
-    const framePath = await captureMovieFrame(
-        currentMovie.title,
-        currentMovie.year,
-        timestamp
-    );
-    room.selectedTimestamp = timestamp;
-    io.to(gameCode).emit("timestamp-submitted", {
-        timestamp: timestamp,
-        framePath: framePath
-    });
 
-    response.json({
-        success: true,
-        message: "Timestamp submitted."
-    });
+    try {
+        const framePath = await captureMovieFrame(
+            currentMovie.title,
+            currentMovie.year,
+            timestamp,
+            `${gameCode}-round${room.currentMovieIndex + 1}`
+        );
+        room.selectedTimestamp = timestamp;
+        io.to(gameCode).emit("timestamp-submitted", {
+            timestamp: timestamp,
+            framePath: framePath
+        });
+
+        response.json({
+            success: true,
+            message: "Timestamp submitted."
+        });
+    }
+    catch (error) {
+        console.error("Capture error:", error);
+        response.status(500).json({
+            error: "Could not capture the frame. Try a different timestamp."
+        });
+    }
 });
 
 app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
@@ -645,6 +686,9 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
     room.guesses.push({
         playerId: playerId,
         guess: guess.trim()
+    });
+    io.to(gameCode).emit("guess-submitted", {
+        playerId: playerId
     });
 
     response.json({
