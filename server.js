@@ -176,6 +176,48 @@ function rotateTimestampSelector(room) {
 
 }
 
+// Move the room to the next round (or finish the game)
+function advanceRound(gameCode, room) {
+
+    // Last movie reached: finish the game
+    if (room.currentMovieIndex >= room.movies.length - 1) {
+        room.status = "finished";
+        io.to(gameCode).emit("game-finished");
+        return "finished";
+    }
+
+    // Move to the next movie and clear the old round's data
+    room.currentMovieIndex++;
+    room.guesses = [];
+    room.selectedTimestamp = null;
+    room.roundEnded = false;
+
+    // Rotate the timestamp selector
+    rotateTimestampSelector(room);
+
+    // Tell everyone a new round has started
+    io.to(gameCode).emit("round-started", {
+        round: room.currentMovieIndex + 1,
+        selectorId: room.currentSelectorId
+    });
+
+    return "next";
+}
+
+// End the current round (called when everyone guessed or the timer runs out)
+function endRound(gameCode, room) {
+
+    // Make sure a round can only end once
+    if (room.roundEnded) {
+        return;
+    }
+    room.roundEnded = true;
+
+    console.log(`Round ${room.currentMovieIndex + 1} ended in room ${gameCode}`);
+
+    // The reveal pause comes in Change 13. For now, move on directly.
+    advanceRound(gameCode, room);
+}
 
 // API endpoint
 app.post("/api/capture", async function (request, response) {
@@ -557,6 +599,7 @@ app.post("/api/rooms/:gameCode/start", function (request, response) {
     room.currentMovieIndex = 0;
     room.currentSelectorIndex = 0;
     room.currentSelectorId = room.players[0].id;
+    room.selectedTimestamp = null;
     io.to(gameCode).emit("game-started");
 
     response.json({
@@ -674,7 +717,9 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
     if (!player) {
         return response.status(403).json({ error: "You are not in this room." });
     }
-
+    if (room.selectedTimestamp === null || room.selectedTimestamp === undefined) {
+        return response.status(400).json({ error: "No frame has been selected yet." });
+    }
     if (!guess || !guess.trim()) {
         return response.status(400).json({ error: "Please enter a movie guess." });
     }
@@ -695,6 +740,9 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
         success: true,
         message: "Guess submitted successfully."
     });
+    if (room.guesses.length === room.players.length){
+        endRound(gameCode, room);
+    }
 });
 
 // Move to the next round
@@ -718,29 +766,15 @@ app.post("/api/rooms/:gameCode/next-round", function (request, response) {
         });
     }
 
-    // Check whether there are more movies
-    if (room.currentMovieIndex >= room.movies.length - 1) {
-        room.status = "finished";
+    const result = advanceRound(gameCode, room);
 
+    if (result === "finished") {
         return response.json({
             success: true,
             message: "Game finished!",
             status: room.status
         });
     }
-
-    // Move to the next movie
-    room.currentMovieIndex++;
-    room.guesses = [];
-    room.selectedTimestamp = null;
-
-    // Rotate the timestamp selector
-    rotateTimestampSelector(room);
-
-    io.to(gameCode).emit("round-started", {
-        round: room.currentMovieIndex + 1,
-        selectorId: room.currentSelectorId
-    });
 
     response.json({
         success: true,
