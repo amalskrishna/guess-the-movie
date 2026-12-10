@@ -1,15 +1,24 @@
 const express = require("express");
 const { chromium } = require("playwright");
 const crypto = require("crypto");
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const { Server } = require("socket.io");
 require("dotenv").config();
 const { GoogleGenAI } = require("@google/genai");
 const ai = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY
+    apiKey: process.env.GEMINI_API_KEY_TEST
 });
 
 const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
 const PORT = 3000;
+const ROUND_DURATION_SECONDS = 15;
+const REVEAL_DURATION_SECONDS = 6;
 const rooms = new Map();
+fs.mkdirSync(path.join(__dirname, "public", "frames"), {recursive: true});
 
 app.use(express.json());
 app.use(express.static("public"));
@@ -19,6 +28,9 @@ app.get("/test", function (request, response) {
 
 // Convert timestamp into seconds
 function timestampToSeconds(timestamp) {
+    if(typeof timestamp === "number"){
+        return timestamp;
+    }
     const parts = timestamp.split(":").map(Number);
 
     if (parts.length === 2) {
@@ -33,7 +45,7 @@ function timestampToSeconds(timestamp) {
 }
 
 // Reusable function to capture a movie frame
-async function captureMovieFrame(query, year, timestamp) {
+async function captureMovieFrame(query, year, timestamp, fileName = "captured-frame") {
     let browser;
 
     try {
@@ -55,7 +67,6 @@ async function captureMovieFrame(query, year, timestamp) {
 
         // Close popup if one appears
         const closeButton = page.locator('button[aria-label="Close"]').first();
-        console.log(closeButton.count());
         //if (await closeButton.count() > 0) {
             await closeButton.click();
         //}
@@ -111,9 +122,29 @@ async function captureMovieFrame(query, year, timestamp) {
             video.currentTime = time;
         }, seconds);
 
+        console.log(`Video jumping to ${timestamp}...`);
+
+        // Wait until the video finishes seeking and has a frame available
+        await videoPlayer.evaluate(async (video) => {
+            await new Promise((resolve, reject) => {
+
+                if (!video.seeking && video.readyState >= 2) {
+                    resolve();
+                    return;
+                }
+
+                video.addEventListener("seeked", () => {
+                    if (video.readyState >= 2) {
+                        resolve();
+                    }
+                }, { once: true });
+
+                video.addEventListener("error", reject, { once: true });
+            });
+        });
+
         console.log(`Video jumped to ${timestamp}!`);
 
-        await page.waitForTimeout(2000);
 
         // Hide player controls
         await page.mouse.move(10, 10);
@@ -121,12 +152,12 @@ async function captureMovieFrame(query, year, timestamp) {
 
         // Capture frame
         await videoPlayer.screenshot({
-            path: "public/captured-frame.png"
+            path: path.join(__dirname, "public", "frames", `${fileName}.png`)
         });
 
         console.log("Screenshot captured!");
 
-        return "/captured-frame.png";
+        return `/frames/${fileName}.png`;
     }
     finally {
         if (browser) {
@@ -147,6 +178,70 @@ function rotateTimestampSelector(room) {
 
 }
 
+// Move the room to the next round (or finish the game)
+function advanceRound(gameCode, room) {
+
+    // Last movie reached: finish the game
+    if (room.currentMovieIndex >= room.movies.length - 1) {
+        room.status = "finished";
+        io.to(gameCode).emit("game-finished");
+        return "finished";
+    }
+
+    // Move to the next movie and clear the old round's data
+    room.currentMovieIndex++;
+    room.guesses = [];
+    room.selectedTimestamp = null;
+    room.roundEnded = false;
+
+    // Rotate the timestamp selector
+    rotateTimestampSelector(room);
+
+    // Tell everyone a new round has started
+    io.to(gameCode).emit("round-started", {
+        round: room.currentMovieIndex + 1,
+        selectorId: room.currentSelectorId
+    });
+
+    return "next";
+}
+
+// End the current round (called when everyone guessed or the timer runs out)
+function endRound(gameCode, room) {
+
+    // Make sure a round can only end once
+    if (room.roundEnded) {
+        return;
+    }
+    room.roundEnded = true;
+    clearTimeout(room.roundTimer);
+
+    console.log(`Round ${room.currentMovieIndex + 1} ended in room ${gameCode}`);
+
+    // Reveal the correct movie and everyone's guesses
+    const movie = room.movies[room.currentMovieIndex];
+
+    io.to(gameCode).emit("round-ended", {
+        title: movie.title,
+        year: movie.year,
+        guesses: room.guesses.map(g => ({
+            playerName: room.players.find(p => p.id === g.playerId)?.name || "Unknown",
+            guess: g.guess
+        })),
+        revealSeconds: REVEAL_DURATION_SECONDS
+    });
+
+    // After the reveal pause, start the next round automatically
+    const roundAtEnd = room.currentMovieIndex;
+
+    room.revealTimer = setTimeout(() => {
+        // Ignore if the room is gone or already moved on
+        if (!rooms.has(gameCode) || room.currentMovieIndex !== roundAtEnd) {
+            return;
+        }
+        advanceRound(gameCode, room);
+    }, REVEAL_DURATION_SECONDS * 1000);
+}
 
 // API endpoint
 app.post("/api/capture", async function (request, response) {
@@ -265,6 +360,15 @@ app.post("/api/generate-movies", async function (request, response) {
         });
 
         const movieList = JSON.parse(result.text);
+        // Randomize movie order
+        for (let i = movieList.movies.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+
+            [movieList.movies[i], movieList.movies[j]] =
+                [movieList.movies[j], movieList.movies[i]];
+        }
+
+        console.log(movieList);
 
         // Check that the movies property is an array
         if (!movieList.movies || !Array.isArray(movieList.movies)) {
@@ -320,6 +424,7 @@ app.post("/api/generate-movies", async function (request, response) {
                 }
             ],
             movies: movieList.movies,
+            guesses: [],
             currentMovieIndex: 0,
             currentSelectorIndex: 0,
             status: "waiting"
@@ -383,6 +488,7 @@ app.post("/api/rooms/:gameCode/join", function (request, response) {
         name: playerName.trim(),
         isHost: false
     });
+    io.to(gameCode).emit("lobby-updated");
 
     // Send safe room information to the player
     response.json({
@@ -398,6 +504,49 @@ app.post("/api/rooms/:gameCode/join", function (request, response) {
     });
 });
 
+// Player leaves a room
+app.post("/api/rooms/:gameCode/leave", (req, res) => {
+    const gameCode = req.params.gameCode.toUpperCase();
+    const { playerId } = req.body;
+
+    const room = rooms.get(gameCode);
+
+    if (!room) {
+        return res.status(404).json({
+            error: "Room not found."
+        });
+    }
+
+    if (room.status !== "waiting") {
+        return res.status(400).json({
+            error: "Cannot leave after the game has started."
+        });
+    }
+
+    if (playerId === room.hostId) {
+        return res.status(400).json({
+            error: "The host must delete the room instead."
+        });
+    }
+
+    const playerIndex = room.players.findIndex(
+        player => player.id === playerId
+    );
+
+    if (playerIndex === -1) {
+        return res.status(404).json({
+            error: "Player not found in this room."
+        });
+    }
+
+    room.players.splice(playerIndex, 1);
+    io.to(gameCode).emit("lobby-updated");
+
+    res.json({
+        success: true,
+        message: "You have left the room."
+    });
+});
 
 // Get room information
 app.get("/api/rooms/:gameCode", function (request, response) {
@@ -419,7 +568,11 @@ app.get("/api/rooms/:gameCode", function (request, response) {
         gameCode: gameCode,
         status: room.status,
         currentRound: room.currentMovieIndex+1,
+        totalRounds: room.movies.length,
         currentSelectorId: room.currentSelectorId,
+        currentSelectorName: room.players.find(
+            player => player.id === room.currentSelectorId
+        )?.name || null,
         players: room.players.map(player => ({
             id: player.id,
             name: player.name,
@@ -470,6 +623,8 @@ app.post("/api/rooms/:gameCode/start", function (request, response) {
     room.currentMovieIndex = 0;
     room.currentSelectorIndex = 0;
     room.currentSelectorId = room.players[0].id;
+    room.selectedTimestamp = null;
+    io.to(gameCode).emit("game-started");
 
     response.json({
         success: true,
@@ -478,6 +633,163 @@ app.post("/api/rooms/:gameCode/start", function (request, response) {
     });
 });
 
+// Host deletes the room
+app.delete("/api/rooms/:gameCode", (req, res) => {
+    const gameCode = req.params.gameCode.toUpperCase();
+    const authorization = req.headers.authorization;
+
+    const room = rooms.get(gameCode);
+
+    if (!room) {
+        return res.status(404).json({
+            error: "Room not found."
+        });
+    }
+
+    const token = authorization?.startsWith("Bearer ")
+        ? authorization.slice(7)
+        : null;
+
+    if (token !== room.hostToken) {
+        return res.status(403).json({
+            error: "Only the host can delete this room."
+        });
+    }
+    if (room.status !== "waiting") {
+        return res.status(400).json({
+            error: "The room cannot be deleted after the game has started."
+        });
+    }
+    io.to(gameCode).emit("room-deleted");
+    rooms.delete(gameCode);
+
+    res.json({
+        success: true,
+        message: "Room deleted successfully."
+    });
+});
+
+app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, response) {
+    const gameCode = request.params.gameCode.toUpperCase();
+    const room = rooms.get(gameCode);
+
+    if (!room) {
+        return response.status(404).json({
+            error: "Room not found."
+        });
+    }
+
+    if (room.status !== "playing") {
+        return response.status(400).json({
+            error: "The game is not currently playing."
+        });
+    }
+
+    const { playerId, timestamp } = request.body;
+
+    if (playerId !== room.currentSelectorId) {
+        return response.status(403).json({
+            error: "You are not the current timestamp selector."
+        });
+    }
+
+    if (!Number.isFinite(timestamp) || timestamp < 0) {
+        return response.status(400).json({
+            error: "Invalid timestamp."
+        });
+    }
+    const currentMovie = room.movies[room.currentMovieIndex];
+    console.log("Current movie:", currentMovie.title, currentMovie.year);
+
+    try {
+        const framePath = await captureMovieFrame(
+            currentMovie.title,
+            currentMovie.year,
+            timestamp,
+            `${gameCode}-round${room.currentMovieIndex + 1}`
+        );
+        room.selectedTimestamp = timestamp;
+
+        // Start the guessing timer
+        const roundAtStart = room.currentMovieIndex;
+
+        clearTimeout(room.roundTimer);
+        room.roundTimer = setTimeout(() => {
+            // Ignore if the room was deleted or the game already moved on
+            if (!rooms.has(gameCode) || room.currentMovieIndex !== roundAtStart) {
+                return;
+            }
+            endRound(gameCode, room);
+        }, ROUND_DURATION_SECONDS * 1000);
+
+        io.to(gameCode).emit("timestamp-submitted", {
+            timestamp: timestamp,
+            framePath: framePath,
+            durationSeconds: ROUND_DURATION_SECONDS
+        });
+
+        response.json({
+            success: true,
+            message: "Timestamp submitted."
+        });
+    }
+    catch (error) {
+        console.error("Capture error:", error);
+        response.status(500).json({
+            error: "Could not capture the frame. Try a different timestamp."
+        });
+    }
+});
+
+app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
+    const gameCode = request.params.gameCode.toUpperCase();
+    const room = rooms.get(gameCode);
+
+    if (!room) {
+        return response.status(404).json({ error: "Room not found." });
+    }
+
+    if (room.status !== "playing") {
+        return response.status(400).json({ error: "The game is not currently playing." });
+    }
+    if (room.roundEnded) {
+        return response.status(400).json({ error: "This round has already ended." });
+    }
+
+    const { playerId, guess } = request.body;
+
+    const player = room.players.find(p => p.id === playerId);
+
+    if (!player) {
+        return response.status(403).json({ error: "You are not in this room." });
+    }
+    if (room.selectedTimestamp === null || room.selectedTimestamp === undefined) {
+        return response.status(400).json({ error: "No frame has been selected yet." });
+    }
+    if (!guess || !guess.trim()) {
+        return response.status(400).json({ error: "Please enter a movie guess." });
+    }
+
+    if (room.guesses.some(g => g.playerId === playerId)) {
+        return response.status(400).json({ error: "You have already submitted your guess." });
+    }
+
+    room.guesses.push({
+        playerId: playerId,
+        guess: guess.trim()
+    });
+    io.to(gameCode).emit("guess-submitted", {
+        playerId: playerId
+    });
+
+    response.json({
+        success: true,
+        message: "Guess submitted successfully."
+    });
+    if (room.guesses.length === room.players.length){
+        endRound(gameCode, room);
+    }
+});
 
 // Move to the next round
 app.post("/api/rooms/:gameCode/next-round", function (request, response) {
@@ -500,22 +812,15 @@ app.post("/api/rooms/:gameCode/next-round", function (request, response) {
         });
     }
 
-    // Check whether there are more movies
-    if (room.currentMovieIndex >= room.movies.length - 1) {
-        room.status = "finished";
+    const result = advanceRound(gameCode, room);
 
+    if (result === "finished") {
         return response.json({
             success: true,
             message: "Game finished!",
             status: room.status
         });
     }
-
-    // Move to the next movie
-    room.currentMovieIndex++;
-
-    // Rotate the timestamp selector
-    rotateTimestampSelector(room);
 
     response.json({
         success: true,
@@ -526,7 +831,24 @@ app.post("/api/rooms/:gameCode/next-round", function (request, response) {
 
 });
 
+// Handle Socket.IO connections
+io.on("connection", (socket) => {
+    console.log("A player connected:", socket.id);
 
-app.listen(PORT, function () {
+    // Player joins a game room
+    socket.on("join-game-room", (gameCode) => {
+        socket.join(gameCode);
+
+        console.log(
+            `Socket ${socket.id} joined game room ${gameCode}`
+        );
+    });
+
+    socket.on("disconnect", () => {
+        console.log("A player disconnected:", socket.id);
+    });
+});
+
+server.listen(PORT, function () {
     console.log(`Server running at http://localhost:${PORT}`);
 });

@@ -1,10 +1,146 @@
+const socket = io();
 let gameCode = null;
 let hostId = null;
 let currentPlayerId = null;
 let hostToken = null;
+let currentSelectorId = null;
+let countdownInterval = null;
+
+function startCountdown(seconds, label) {
+    const timerElement = document.getElementById("game-timer");
+    if (!timerElement) {
+        return;
+    }
+
+    clearInterval(countdownInterval);
+
+    let remaining = seconds;
+    timerElement.textContent = `${label}: ${remaining}s`;
+
+    countdownInterval = setInterval(() => {
+        remaining--;
+
+        if (remaining <= 0) {
+            clearInterval(countdownInterval);
+            timerElement.textContent = `${label}: 0s`;
+            return;
+        }
+
+        timerElement.textContent = `${label}: ${remaining}s`;
+    }, 1000);
+}
+const urlParams = new URLSearchParams(window.location.search);
+const roomCodeFromUrl = urlParams.get("room");
+const playerIdFromUrl = urlParams.get("player");
+if(playerIdFromUrl){
+    currentPlayerId=playerIdFromUrl;
+}
+if(roomCodeFromUrl){
+    gameCode = roomCodeFromUrl;
+}
+if (gameCode && document.getElementById("game-round")) {
+    socket.emit("join-game-room", gameCode);
+    loadGameState();
+}
+
+socket.on("lobby-updated", ()=>{
+    if (gameCode) {
+        loadRoomLobby(gameCode);
+    }
+});
+socket.on("game-started", () => {
+    window.location.href = `/game.html?room=${gameCode}&player=${currentPlayerId}`;
+});
+socket.on("room-deleted", () => {
+    alert("The host has deleted this room.");
+    window.location.href = "/";
+});
+socket.on("timestamp-submitted", (data) => {
+    console.log("Timestamp selected:", data.timestamp);
+    const movieFrame = document.getElementById("movie-frame");
+    if(movieFrame){
+        movieFrame.src=data.framePath;
+    }
+    const timestampSection = document.getElementById("timestamp-section");
+    const guessSection = document.getElementById("guess-section");
+
+    if (timestampSection) {
+        timestampSection.classList.add("hidden");
+    }
+
+    if (guessSection) {
+        guessSection.classList.remove("hidden");
+    }
+    startCountdown(data.durationSeconds, "Time left");
+});
+
+socket.on("guess-submitted", (data)=> {
+    console.log("Player submitted a guess:", data.playerId);
+});
+
+socket.on("round-ended", (data) => {
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    // Block late guesses
+    document.getElementById("submit-guess-button").disabled = true;
+
+    // Show the correct movie
+    document.getElementById("correct-movie").textContent =
+        `It was: ${data.title} (${data.year})`;
+
+    // Show what everyone guessed
+    const guessList = document.getElementById("reveal-guesses");
+    guessList.innerHTML = "";
+
+    data.guesses.forEach(function (g) {
+        const li = document.createElement("li");
+        li.textContent = `${g.playerName}: ${g.guess}`;
+        guessList.appendChild(li);
+    });
+
+    document.getElementById("round-result").textContent =
+        data.guesses.length === 0 ? "Nobody guessed." : "";
+
+    document.getElementById("answer-reveal").classList.remove("hidden");
+
+    // Count down to the next round
+    startCountdown(data.revealSeconds, "Next round in");
+});
+
+socket.on("round-started", (data) => {
+    console.log("New round started:", data.round);
+
+    // Only the game page has these elements
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    // Hide the guess box and the reveal, and reset the timer text
+    document.getElementById("guess-section").classList.add("hidden");
+    document.getElementById("answer-reveal").classList.add("hidden");
+    clearInterval(countdownInterval);
+    document.getElementById("game-timer").textContent = "Waiting for the timestamp...";
+    document.getElementById("movie-frame").src = "";
+
+    // Clear the old guess and let the player guess again
+    document.getElementById("movie-guess").value = "";
+    document.getElementById("submit-guess-button").disabled = false;
+
+    // Reset the timestamp button (use your button's real label here)
+    const timestampButton = document.getElementById("submit-timestamp-button");
+    timestampButton.disabled = false;
+    timestampButton.textContent = "Submit Timestamp";
+
+    // Reload the round number, selector name, and who sees the slider
+    loadGameState();
+});
+
 const form = document.getElementById("capture-form");
 
-form.addEventListener("submit", async function (event) {
+if (form) {
+    form.addEventListener("submit", async function (event) {
     event.preventDefault();
 
     const searchQuery = document.getElementById("search-query").value;
@@ -44,9 +180,10 @@ form.addEventListener("submit", async function (event) {
         alert(error.message);
     }
 });
-
+}
 
 const movieForm = document.getElementById("movie-form");
+if (movieForm){
 movieForm.addEventListener("submit", async function (event) {
     event.preventDefault();
 
@@ -80,8 +217,8 @@ movieForm.addEventListener("submit", async function (event) {
         hostId = data.hostId;
         currentPlayerId = hostId;
         hostToken = data.hostToken;
+        socket.emit("join-game-room", gameCode);
         loadRoomLobby(gameCode);
-        startLobbyPolling(gameCode);
 
         if (!response.ok) {
             throw new Error(data.error || "Movie generation failed.");
@@ -97,14 +234,15 @@ movieForm.addEventListener("submit", async function (event) {
         button.textContent = "Generate Movies";
     }
 });
-
+}
 
 const joinForm = document.getElementById("join-form");
+if(joinForm){
 joinForm.addEventListener("submit", async function (event) {
     event.preventDefault();
 
     const playerName = document.getElementById("join-player-name").value.trim();
-    let gameCode = document.getElementById("join-game-code").value.trim();
+    gameCode = document.getElementById("join-game-code").value.trim();
 
     const results = document.getElementById("join-results");
     const button = joinForm.querySelector("button");
@@ -135,8 +273,10 @@ joinForm.addEventListener("submit", async function (event) {
         console.log("Joined room:", data);
         gameCode = data.gameCode;
         currentPlayerId = data.playerId;
+        socket.emit("join-game-room", gameCode);
+        joinForm.classList.add("hidden");
+        document.getElementById("join-lobby").classList.remove("hidden");
         loadRoomLobby(gameCode);
-        startLobbyPolling(gameCode);
 
     } catch (error) {
         results.textContent = "Error: " + error.message;
@@ -146,7 +286,150 @@ joinForm.addEventListener("submit", async function (event) {
         button.textContent = "Join Game";
     }
 });
+}
 
+async function loadGameState() {
+    try {
+        const response = await fetch(`/api/rooms/${gameCode}`);
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.error || "Unable to load game.");
+        }
+
+        currentSelectorId = data.currentSelectorId;
+        const gamePlayerList = document.getElementById("game-player-list");
+
+        gamePlayerList.innerHTML = "";
+
+        data.players.forEach(player => {
+            const li = document.createElement("li");
+            li.textContent = player.name;
+
+            if (player.id === data.currentSelectorId) {
+                li.textContent += " (Selecting)";
+            }
+
+            gamePlayerList.appendChild(li);
+        });
+        document.getElementById("game-round").textContent =
+            `Round ${data.currentRound} of ${data.totalRounds}`;
+        const selectorElement = document.getElementById("timestamp-section");
+        if (data.currentSelectorId === currentPlayerId) {
+            selectorElement.classList.remove("hidden");
+        } else {
+            selectorElement.classList.add("hidden");
+        }
+
+        const selectorMessage = document.getElementById("selector-message");
+        if (data.currentSelectorId === currentPlayerId) {
+            selectorMessage.textContent = "You are selecting the timestamp!";
+        } else {
+            selectorMessage.textContent =
+                `Waiting for ${data.currentSelectorName} to select a timestamp...`;
+        }
+
+        const timestampSlider = document.getElementById("timestamp-slider");
+        const selectedTimestamp = document.getElementById("selected-timestamp");
+
+        if (timestampSlider && selectedTimestamp) {
+            timestampSlider.addEventListener("input", function () {
+                const totalSeconds = Number(timestampSlider.value);
+
+                const hours = Math.floor(totalSeconds / 3600);
+                const minutes = Math.floor((totalSeconds % 3600) / 60);
+                const seconds = totalSeconds % 60;
+
+                selectedTimestamp.textContent =
+                    `${String(hours).padStart(2, "0")}:` +
+                    `${String(minutes).padStart(2, "0")}:` +
+                    `${String(seconds).padStart(2, "0")}`;
+            });
+        }
+    } catch (error) {
+        console.error("Game loading error:", error);
+        alert(error.message);
+    }
+}
+
+const submitTimestampButton = document.getElementById("submit-timestamp-button");
+if (submitTimestampButton) {
+    submitTimestampButton.addEventListener("click", async function () {
+        const timestampSlider = document.getElementById("timestamp-slider");
+        const timestamp = Number(timestampSlider.value);
+
+        console.log("Selected timestamp:", timestamp);
+        const originalText = submitTimestampButton.textContent;
+        submitTimestampButton.disabled = true;
+        submitTimestampButton.textContent = "Capturing frame....(about 20s)";
+
+    try {
+        const response = await fetch(
+            `/api/rooms/${gameCode}/submit-timestamp`,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    playerId: currentPlayerId,
+                    timestamp: timestamp
+                })
+            }
+        );
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.error || "Unable to submit timestamp.");
+        }
+
+        console.log("Timestamp submitted successfully.");
+
+    } catch (error) {
+        console.error("Timestamp submission error:", error);
+        alert(error.message);
+        submitTimestampButton.disabled = false;
+        submitTimestampButton.textContent = originalText;
+    }
+    });
+}
+
+const submitGuessButton = document.getElementById("submit-guess-button");
+if (submitGuessButton) {
+    submitGuessButton.addEventListener("click", async function () {
+        const guess = document.getElementById("movie-guess").value.trim();
+
+        try {
+            const response = await fetch(
+                `/api/rooms/${gameCode}/submit-guess`,
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        playerId: currentPlayerId,
+                        guess: guess
+                    })
+                }
+            );
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.error || "Unable to submit guess.");
+            }
+
+            alert("Guess submitted successfully!");
+
+            submitGuessButton.disabled = true;
+
+        } catch (error) {
+            alert(error.message);
+        }
+    });
+}
 
 async function loadRoomLobby(gameCode) {
     try {
@@ -158,21 +441,33 @@ async function loadRoomLobby(gameCode) {
         }
 
         // Show the lobby
-        document.getElementById("room-lobby")
-            .classList.remove("hidden");
+        // Show the correct lobby
+        const isHost = currentPlayerId === hostId && hostId !== null;
+
+        const lobbyElement = document.getElementById(
+            isHost ? "host-lobby" : "join-lobby"
+        );
+
+        lobbyElement.classList.remove("hidden");
 
         // Display game code and status
-        document.getElementById("lobby-game-code").textContent =
-            data.gameCode;
+        const gameCodeElement = document.getElementById(
+            isHost ? "lobby-game-code" : "join-lobby-game-code"
+        );
+        gameCodeElement.textContent = data.gameCode;
 
-        document.getElementById("lobby-status").textContent =
-            `Status: ${data.status}`;
+        const statusElement = document.getElementById(
+            isHost ? "lobby-status" : "join-lobby-status"
+        );
+        statusElement.textContent = `Status: ${data.status}`;
 
         // Display current round
+        if(isHost){
         document.getElementById("lobby-round").textContent =
             data.status === "waiting"
                 ? "Round: Waiting to start"
                 : `Round: ${data.currentRound}`;
+        }
 
         // Find the timestamp selector
         const selector = data.players.find(function (player) {
@@ -180,13 +475,17 @@ async function loadRoomLobby(gameCode) {
         });
 
         // Display selector name
+        if(isHost){
         document.getElementById("lobby-selector").textContent =
             selector
                 ? `Timestamp Selector: ${selector.name}`
                 : "Timestamp Selector: Not assigned";
-                
+        }
+
         // Get the player list element
-        const playerList = document.getElementById("player-list");
+        const playerList = document.getElementById(
+            isHost? "player-list" : "join-player-list"
+        );
 
         // Clear the previous player list
         playerList.innerHTML = "";
@@ -205,49 +504,32 @@ async function loadRoomLobby(gameCode) {
         const startButton =
             document.getElementById("start-game-button");
 
-        if (currentPlayerId === hostId && hostId !== null) {
-            startButton.classList.remove("hidden");
-        } else {
-            startButton.classList.add("hidden");
+        if (startButton) {
+            if (isHost) {
+                startButton.classList.remove("hidden");
+                startButton.disabled = data.players.length < 2;
+            } else {
+                startButton.classList.add("hidden");
+            }
         }
 
-        // Show Next Round button only to the host during a game
-        const nextRoundButton =
-            document.getElementById("next-round-button");
+        } catch (error) {
+            console.error("Lobby error:", error);
 
-        if (currentPlayerId === hostId && hostId !== null &&
-            data.status === "playing") {
+            if (error.message === "Unable to load room." ||
+                error.message === "Room not found.") {
 
-            nextRoundButton.classList.remove("hidden");
+                alert("The room has been closed by the host.");
+                window.location.href = "/";
+                return;
+            }
 
-        } else {
-
-            nextRoundButton.classList.add("hidden");
-
+            alert(error.message);
         }
-
-    } catch (error) {
-        console.error("Lobby error:", error);
-        alert(error.message);
-    }
-}
-
-let lobbyInterval = null;
-function startLobbyPolling(gameCode) {
-
-    // Stop any previous polling
-    if (lobbyInterval !== null) {
-        clearInterval(lobbyInterval);
-    }
-
-    // Refresh the lobby every 2 seconds
-    lobbyInterval = setInterval(function () {
-        loadRoomLobby(gameCode);
-    }, 2000);
 }
 
 const startGameButton = document.getElementById("start-game-button");
-
+if(startGameButton){
 startGameButton.addEventListener("click", async function () {
 
     try {
@@ -265,8 +547,6 @@ startGameButton.addEventListener("click", async function () {
             throw new Error(data.error || "Unable to start game.");
         }
 
-        alert("Game started successfully!");
-
         // Refresh the lobby
         loadRoomLobby(gameCode);
 
@@ -274,10 +554,10 @@ startGameButton.addEventListener("click", async function () {
         alert(error.message);
     }
 });
-
+}
 
 const nextRoundButton = document.getElementById("next-round-button");
-
+if(nextRoundButton){
 nextRoundButton.addEventListener("click", async function () {
 
     try {
@@ -311,3 +591,99 @@ nextRoundButton.addEventListener("click", async function () {
     }
 
 });
+}
+
+const exitRoomButton = document.getElementById("exit-room-button");
+if (exitRoomButton) {
+    exitRoomButton.addEventListener("click", async function () {
+        try {
+            const response = await fetch(`/api/rooms/${gameCode}/leave`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    playerId: currentPlayerId
+                })
+            });
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.error || "Unable to leave room.");
+            }
+
+            // Reset player information
+            currentPlayerId = null;
+            gameCode = null;
+
+            // Return to the join form
+            document.getElementById("join-lobby").classList.add("hidden");
+            joinForm.classList.remove("hidden");
+
+            alert("You have left the room.");
+
+        } catch (error) {
+            alert(error.message);
+        }
+    });
+}
+
+const deleteRoomButton = document.getElementById("delete-room-button");
+if (deleteRoomButton) {
+    deleteRoomButton.addEventListener("click", async function () {
+
+        const confirmed = confirm(
+            "Are you sure you want to delete this room?"
+        );
+
+        if (!confirmed) {
+            return;
+        }
+
+        try {
+            const response = await fetch(`/api/rooms/${gameCode}`, {
+                method: "DELETE",
+                headers: {
+                    "Authorization": `Bearer ${hostToken}`
+                }
+            });
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(
+                    data.error || "Unable to delete room."
+                );
+            }
+
+            alert("Room deleted successfully.");
+
+            window.location.href = "/";
+
+        } catch (error) {
+            alert(error.message);
+        }
+    });
+}
+
+
+const copyCodeButton = document.getElementById("copy-code-button");
+if (copyCodeButton) {
+    copyCodeButton.addEventListener("click", async function () {
+        try {
+            const roomCode = document.getElementById("lobby-game-code").textContent;
+
+            await navigator.clipboard.writeText(roomCode);
+
+            copyCodeButton.textContent = "Copied!";
+
+            setTimeout(() => {
+                copyCodeButton.textContent = "Copy Code";
+            }, 2000);
+
+        } catch (error) {
+            alert("Unable to copy room code.");
+        }
+    });
+}
