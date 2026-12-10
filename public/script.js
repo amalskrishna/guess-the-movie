@@ -4,6 +4,31 @@ let hostId = null;
 let currentPlayerId = null;
 let hostToken = null;
 let currentSelectorId = null;
+let countdownInterval = null;
+
+function startCountdown(seconds, label) {
+    const timerElement = document.getElementById("game-timer");
+    if (!timerElement) {
+        return;
+    }
+
+    clearInterval(countdownInterval);
+
+    let remaining = seconds;
+    timerElement.textContent = `${label}: ${remaining}s`;
+
+    countdownInterval = setInterval(() => {
+        remaining--;
+
+        if (remaining <= 0) {
+            clearInterval(countdownInterval);
+            timerElement.textContent = `${label}: 0s`;
+            return;
+        }
+
+        timerElement.textContent = `${label}: ${remaining}s`;
+    }, 1000);
+}
 const urlParams = new URLSearchParams(window.location.search);
 const roomCodeFromUrl = urlParams.get("room");
 const playerIdFromUrl = urlParams.get("player");
@@ -46,10 +71,42 @@ socket.on("timestamp-submitted", (data) => {
     if (guessSection) {
         guessSection.classList.remove("hidden");
     }
+    startCountdown(data.durationSeconds, "Time left");
 });
 
 socket.on("guess-submitted", (data)=> {
     console.log("Player submitted a guess:", data.playerId);
+});
+
+socket.on("round-ended", (data) => {
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    // Block late guesses
+    document.getElementById("submit-guess-button").disabled = true;
+
+    // Show the correct movie
+    document.getElementById("correct-movie").textContent =
+        `It was: ${data.title} (${data.year})`;
+
+    // Show what everyone guessed
+    const guessList = document.getElementById("reveal-guesses");
+    guessList.innerHTML = "";
+
+    data.guesses.forEach(function (g) {
+        const li = document.createElement("li");
+        li.textContent = `${g.playerName}: ${g.guess}`;
+        guessList.appendChild(li);
+    });
+
+    document.getElementById("round-result").textContent =
+        data.guesses.length === 0 ? "Nobody guessed." : "";
+
+    document.getElementById("answer-reveal").classList.remove("hidden");
+
+    // Count down to the next round
+    startCountdown(data.revealSeconds, "Next round in");
 });
 
 socket.on("round-started", (data) => {
@@ -60,8 +117,11 @@ socket.on("round-started", (data) => {
         return;
     }
 
-    // Hide the guess box and clear the old frame
+    // Hide the guess box and the reveal, and reset the timer text
     document.getElementById("guess-section").classList.add("hidden");
+    document.getElementById("answer-reveal").classList.add("hidden");
+    clearInterval(countdownInterval);
+    document.getElementById("game-timer").textContent = "Waiting for the timestamp...";
     document.getElementById("movie-frame").src = "";
 
     // Clear the old guess and let the player guess again

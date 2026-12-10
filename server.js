@@ -15,6 +15,8 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 const PORT = 3000;
+const ROUND_DURATION_SECONDS = 15;
+const REVEAL_DURATION_SECONDS = 6;
 const rooms = new Map();
 fs.mkdirSync(path.join(__dirname, "public", "frames"), {recursive: true});
 
@@ -212,11 +214,33 @@ function endRound(gameCode, room) {
         return;
     }
     room.roundEnded = true;
+    clearTimeout(room.roundTimer);
 
     console.log(`Round ${room.currentMovieIndex + 1} ended in room ${gameCode}`);
 
-    // The reveal pause comes in Change 13. For now, move on directly.
-    advanceRound(gameCode, room);
+    // Reveal the correct movie and everyone's guesses
+    const movie = room.movies[room.currentMovieIndex];
+
+    io.to(gameCode).emit("round-ended", {
+        title: movie.title,
+        year: movie.year,
+        guesses: room.guesses.map(g => ({
+            playerName: room.players.find(p => p.id === g.playerId)?.name || "Unknown",
+            guess: g.guess
+        })),
+        revealSeconds: REVEAL_DURATION_SECONDS
+    });
+
+    // After the reveal pause, start the next round automatically
+    const roundAtEnd = room.currentMovieIndex;
+
+    room.revealTimer = setTimeout(() => {
+        // Ignore if the room is gone or already moved on
+        if (!rooms.has(gameCode) || room.currentMovieIndex !== roundAtEnd) {
+            return;
+        }
+        advanceRound(gameCode, room);
+    }, REVEAL_DURATION_SECONDS * 1000);
 }
 
 // API endpoint
@@ -631,6 +655,11 @@ app.delete("/api/rooms/:gameCode", (req, res) => {
             error: "Only the host can delete this room."
         });
     }
+    if (room.status !== "waiting") {
+        return res.status(400).json({
+            error: "The room cannot be deleted after the game has started."
+        });
+    }
     io.to(gameCode).emit("room-deleted");
     rooms.delete(gameCode);
 
@@ -680,9 +709,23 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
             `${gameCode}-round${room.currentMovieIndex + 1}`
         );
         room.selectedTimestamp = timestamp;
+
+        // Start the guessing timer
+        const roundAtStart = room.currentMovieIndex;
+
+        clearTimeout(room.roundTimer);
+        room.roundTimer = setTimeout(() => {
+            // Ignore if the room was deleted or the game already moved on
+            if (!rooms.has(gameCode) || room.currentMovieIndex !== roundAtStart) {
+                return;
+            }
+            endRound(gameCode, room);
+        }, ROUND_DURATION_SECONDS * 1000);
+
         io.to(gameCode).emit("timestamp-submitted", {
             timestamp: timestamp,
-            framePath: framePath
+            framePath: framePath,
+            durationSeconds: ROUND_DURATION_SECONDS
         });
 
         response.json({
@@ -708,6 +751,9 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
 
     if (room.status !== "playing") {
         return response.status(400).json({ error: "The game is not currently playing." });
+    }
+    if (room.roundEnded) {
+        return response.status(400).json({ error: "This round has already ended." });
     }
 
     const { playerId, guess } = request.body;
