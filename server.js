@@ -731,9 +731,16 @@ app.post("/api/rooms/:gameCode/next-round", function (request, response) {
 
     // Move to the next movie
     room.currentMovieIndex++;
+    room.guesses = [];
+    room.selectedTimestamp = null;
 
     // Rotate the timestamp selector
     rotateTimestampSelector(room);
+
+    io.to(gameCode).emit("round-started", {
+        round: room.currentMovieIndex + 1,
+        selectorId: room.currentSelectorId
+    });
 
     response.json({
         success: true,

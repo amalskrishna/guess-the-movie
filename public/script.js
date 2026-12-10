@@ -52,6 +52,31 @@ socket.on("guess-submitted", (data)=> {
     console.log("Player submitted a guess:", data.playerId);
 });
 
+socket.on("round-started", (data) => {
+    console.log("New round started:", data.round);
+
+    // Only the game page has these elements
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    // Hide the guess box and clear the old frame
+    document.getElementById("guess-section").classList.add("hidden");
+    document.getElementById("movie-frame").src = "";
+
+    // Clear the old guess and let the player guess again
+    document.getElementById("movie-guess").value = "";
+    document.getElementById("submit-guess-button").disabled = false;
+
+    // Reset the timestamp button (use your button's real label here)
+    const timestampButton = document.getElementById("submit-timestamp-button");
+    timestampButton.disabled = false;
+    timestampButton.textContent = "Submit Timestamp";
+
+    // Reload the round number, selector name, and who sees the slider
+    loadGameState();
+});
+
 const form = document.getElementById("capture-form");
 
 if (form) {
