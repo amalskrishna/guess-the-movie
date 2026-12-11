@@ -723,7 +723,10 @@ async function loadResults() {
         data.scores.forEach(function (player, index) {
             const row = document.createElement("tr");
 
-            [index + 1, player.name, player.score, "-"].forEach(function (value) {
+            const timeText = player.avgSeconds === null
+                ? "-"
+                : `${player.avgSeconds.toFixed(1)}s`;
+            [index + 1, player.name, player.score, timeText].forEach(function (value) {
                 const cell = document.createElement("td");
                 cell.textContent = value;
                 row.appendChild(cell);
@@ -733,9 +736,9 @@ async function loadResults() {
         });
 
         // Winner (handles ties)
-        const topScore = data.scores[0].score;
+        const first = data.scores[0];
         const winners = data.scores
-            .filter(p => p.score === topScore)
+            .filter(p => p.score === first.score && p.avgSeconds === first.avgSeconds)
             .map(p => p.name);
 
         document.getElementById("winner-name").textContent =

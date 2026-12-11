@@ -15,8 +15,8 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 const PORT = 3000;
-const ROUND_DURATION_SECONDS = 15;
-const REVEAL_DURATION_SECONDS = 6;
+const ROUND_DURATION_SECONDS = 30;
+const REVEAL_DURATION_SECONDS = 10;
 const rooms = new Map();
 fs.mkdirSync(path.join(__dirname, "public", "frames"), {recursive: true});
 
@@ -242,6 +242,8 @@ function endRound(gameCode, room) {
 
         if (player && correct) {
             player.score += 1;
+            player.correctTimeMs += g.timeMs;
+            player.correctCount += 1;
         }
 
         return {
@@ -453,7 +455,9 @@ app.post("/api/generate-movies", async function (request, response) {
                     id: hostId,
                     name: hostName.trim(),
                     isHost: true,
-                    score: 0
+                    score: 0,
+                    correctTimeMs: 0,
+                    correctCount: 0
                 }
             ],
             movies: movieList.movies,
@@ -520,7 +524,9 @@ app.post("/api/rooms/:gameCode/join", function (request, response) {
         id: playerId,
         name: playerName.trim(),
         isHost: false,
-        score: 0
+        score: 0,
+        correctTimeMs: 0,
+        correctCount: 0
     });
     io.to(gameCode).emit("lobby-updated");
 
@@ -630,8 +636,21 @@ app.get("/api/rooms/:gameCode/results", function (request, response) {
     }
 
     const scores = room.players
-        .map(p => ({ name: p.name, score: p.score }))
-        .sort((a, b) => b.score - a.score);
+        .map(p => ({
+            name: p.name,
+            score: p.score,
+            avgSeconds: p.correctCount > 0
+                ? p.correctTimeMs / p.correctCount / 1000
+                : null
+        }))
+        .sort((a, b) => {
+            // Higher score first
+            if (b.score !== a.score) {
+                return b.score - a.score;
+            }
+            // Same score: faster average time first (no time goes last)
+            return (a.avgSeconds ?? Infinity) - (b.avgSeconds ?? Infinity);
+        });
 
     response.json({ success: true, scores: scores });
 });
@@ -763,6 +782,7 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
             `${gameCode}-round${room.currentMovieIndex + 1}`
         );
         room.selectedTimestamp = timestamp;
+        room.roundStartedAt = Date.now();
 
         // Start the guessing timer
         const roundAtStart = room.currentMovieIndex;
@@ -830,7 +850,8 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
 
     room.guesses.push({
         playerId: playerId,
-        guess: guess.trim()
+        guess: guess.trim(),
+        timeMs: Date.now() - room.roundStartedAt
     });
     io.to(gameCode).emit("guess-submitted", {
         playerId: playerId
