@@ -17,8 +17,18 @@ const io = new Server(server);
 const PORT = 3000;
 const ROUND_DURATION_SECONDS = 30;
 const REVEAL_DURATION_SECONDS = 10;
+
+const FINISHED_ROOM_TTL_MS = 10 * 60 * 1000;   // 10 minutes
+const MAX_ROOM_AGE_MS = 3 * 60 * 60 * 1000;    // 3 hours
+const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;     // check every 5 minutes
 const rooms = new Map();
-fs.mkdirSync(path.join(__dirname, "public", "frames"), {recursive: true});
+
+const FRAMES_DIR = path.join(__dirname, "public", "frames");
+fs.mkdirSync(FRAMES_DIR, { recursive: true });
+// Remove screenshots left over from before the last restart
+fs.readdirSync(FRAMES_DIR)
+    .filter(file => file.includes("-round"))
+    .forEach(file => fs.unlinkSync(path.join(FRAMES_DIR, file)));
 
 app.use(express.json());
 app.use(express.static("public"));
@@ -117,12 +127,35 @@ async function captureMovieFrame(query, year, timestamp, fileName = "captured-fr
             state: "visible"
         });
 
-        // Seek to timestamp
+        // Wait until the video knows its own length (give up after 10 seconds)
+        await videoPlayer.evaluate(async (video) => {
+            if (video.readyState >= 1) {
+                return;
+            }
+
+            await new Promise((resolve, reject) => {
+                video.addEventListener("loadedmetadata", resolve, { once: true });
+                video.addEventListener("error", reject, { once: true });
+                setTimeout(resolve, 10000);
+            });
+        });
+
+        // If the chosen time is past the end, use a point 5 seconds before the end
+        const duration = await videoPlayer.evaluate(video => video.duration);
+        let seekSeconds = seconds;
+
+        if (Number.isFinite(duration)) {
+            seekSeconds = Math.min(seconds, Math.max(duration - 5, 0));
+        }
+
+        console.log(`Video length: ${duration}s, requested: ${seconds}s, using: ${seekSeconds}s`);
+
+        // Seek to the timestamp
         await videoPlayer.evaluate((video, time) => {
             video.currentTime = time;
-        }, seconds);
+        }, seekSeconds);
 
-        console.log(`Video jumping to ${timestamp}...`);
+        console.log(`Video jumping to ${seekSeconds}s...`);
 
         // Wait until the video finishes seeking and has a frame available
         await videoPlayer.evaluate(async (video) => {
@@ -143,7 +176,7 @@ async function captureMovieFrame(query, year, timestamp, fileName = "captured-fr
             });
         });
 
-        console.log(`Video jumped to ${timestamp}!`);
+        console.log(`Video jumped to ${seekSeconds}s!`);
 
 
         // Hide player controls
@@ -184,6 +217,7 @@ function advanceRound(gameCode, room) {
     // Last movie reached: finish the game
     if (room.currentMovieIndex >= room.movies.length - 1) {
         room.status = "finished";
+        room.finishedAt = Date.now();
         io.to(gameCode).emit("game-finished");
         return "finished";
     }
@@ -464,7 +498,8 @@ app.post("/api/generate-movies", async function (request, response) {
             guesses: [],
             currentMovieIndex: 0,
             currentSelectorIndex: 0,
-            status: "waiting"
+            status: "waiting",
+            createdAt: Date.now()
         });
 
         // Send game code to frontend
@@ -923,6 +958,49 @@ io.on("connection", (socket) => {
         console.log("A player disconnected:", socket.id);
     });
 });
+
+// Delete the screenshots that belong to one room
+function deleteRoomFrames(gameCode) {
+    fs.readdir(FRAMES_DIR, (error, files) => {
+        if (error) {
+            console.error("Could not read frames folder:", error);
+            return;
+        }
+
+        files
+            .filter(file => file.startsWith(`${gameCode}-round`))
+            .forEach(file => {
+                fs.unlink(path.join(FRAMES_DIR, file), (unlinkError) => {
+                    if (unlinkError) {
+                        console.error("Could not delete frame:", file, unlinkError);
+                    }
+                });
+            });
+    });
+}
+
+// Remove finished and abandoned rooms
+function cleanupRooms() {
+    const now = Date.now();
+
+    for (const [gameCode, room] of rooms) {
+        const finishedLongAgo =
+            room.status === "finished" &&
+            now - room.finishedAt > FINISHED_ROOM_TTL_MS;
+
+        const tooOld = now - room.createdAt > MAX_ROOM_AGE_MS;
+
+        if (finishedLongAgo || tooOld) {
+            clearTimeout(room.roundTimer);
+            clearTimeout(room.revealTimer);
+            deleteRoomFrames(gameCode);
+            rooms.delete(gameCode);
+            console.log(`Cleaned up room ${gameCode}`);
+        }
+    }
+}
+
+setInterval(cleanupRooms, CLEANUP_INTERVAL_MS);
 
 server.listen(PORT, function () {
     console.log(`Server running at http://localhost:${PORT}`);
