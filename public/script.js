@@ -5,6 +5,26 @@ let currentPlayerId = null;
 let hostToken = null;
 let currentSelectorId = null;
 let countdownInterval = null;
+function saveSession() {
+    try {
+        sessionStorage.setItem("movieGameSession", JSON.stringify({
+            gameCode: gameCode,
+            currentPlayerId: currentPlayerId,
+            hostId: hostId,
+            hostToken: hostToken
+        }));
+    } catch (error) {
+        console.error("Could not save session:", error);
+    }
+}
+
+function clearSession() {
+    try {
+        sessionStorage.removeItem("movieGameSession");
+    } catch (error) {
+        console.error("Could not clear session:", error);
+    }
+}
 
 function startCountdown(seconds, label) {
     const timerElement = document.getElementById("game-timer");
@@ -60,7 +80,7 @@ if(roomCodeFromUrl){
     gameCode = roomCodeFromUrl;
 }
 if (gameCode && document.getElementById("game-round")) {
-    socket.emit("join-game-room", gameCode);
+    socket.emit("join-game-room", gameCode, currentPlayerId);
     loadGameState();
 }
 
@@ -73,6 +93,7 @@ socket.on("game-started", () => {
     window.location.href = `/game.html?room=${gameCode}&player=${currentPlayerId}`;
 });
 socket.on("room-deleted", () => {
+    clearSession();
     alert("The host has deleted this room.");
     window.location.href = "/";
 });
@@ -245,16 +266,18 @@ movieForm.addEventListener("submit", async function (event) {
 
         const data = await response.json();
         console.log(data);
-        gameCode = data.gameCode;
-        hostId = data.hostId;
-        currentPlayerId = hostId;
-        hostToken = data.hostToken;
-        socket.emit("join-game-room", gameCode);
-        loadRoomLobby(gameCode);
 
         if (!response.ok) {
             throw new Error(data.error || "Movie generation failed.");
         }
+
+        gameCode = data.gameCode;
+        hostId = data.hostId;
+        currentPlayerId = hostId;
+        hostToken = data.hostToken;
+        saveSession();
+        socket.emit("join-game-room", gameCode, currentPlayerId);
+        loadRoomLobby(gameCode);
 
         results.textContent =
             `Game created successfully! Game code: ${gameCode}. ${data.totalMovies} rounds are ready.`;
@@ -305,7 +328,8 @@ joinForm.addEventListener("submit", async function (event) {
         console.log("Joined room:", data);
         gameCode = data.gameCode;
         currentPlayerId = data.playerId;
-        socket.emit("join-game-room", gameCode);
+        saveSession();
+        socket.emit("join-game-room", gameCode, currentPlayerId);
         joinForm.classList.add("hidden");
         document.getElementById("join-lobby").classList.remove("hidden");
         loadRoomLobby(gameCode);
@@ -458,6 +482,16 @@ async function loadRoomLobby(gameCode) {
         if (!response.ok) {
             throw new Error(data.error || "Unable to load room.");
         }
+        // If the game already started or finished, go to the right page
+        if (data.status === "playing") {
+            window.location.href = `/game.html?room=${data.gameCode}&player=${currentPlayerId}`;
+            return;
+        }
+
+        if (data.status === "finished") {
+            window.location.href = `/leaderboard.html?room=${data.gameCode}&player=${currentPlayerId}`;
+            return;
+        }
 
         // Show the lobby
         // Show the correct lobby
@@ -537,7 +571,7 @@ async function loadRoomLobby(gameCode) {
 
             if (error.message === "Unable to load room." ||
                 error.message === "Room not found.") {
-
+                clearSession();
                 alert("The room has been closed by the host.");
                 window.location.href = "/";
                 return;
@@ -635,6 +669,7 @@ if (exitRoomButton) {
             // Reset player information
             currentPlayerId = null;
             gameCode = null;
+            clearSession();
 
             // Return to the join form
             document.getElementById("join-lobby").classList.add("hidden");
@@ -677,6 +712,7 @@ if (deleteRoomButton) {
             }
 
             alert("Room deleted successfully.");
+            clearSession();
 
             window.location.href = "/";
 
@@ -757,6 +793,30 @@ if (document.getElementById("leaderboard-body")) {
 const returnHomeButton = document.getElementById("return-home-button");
 if (returnHomeButton) {
     returnHomeButton.addEventListener("click", function () {
+        clearSession();
         window.location.href = "/";
     });
+}
+
+// Restore the lobby after a refresh (home page only)
+if (document.getElementById("movie-form")) {
+    try {
+        const saved = JSON.parse(sessionStorage.getItem("movieGameSession"));
+
+        if (saved && saved.gameCode && saved.currentPlayerId) {
+            gameCode = saved.gameCode;
+            currentPlayerId = saved.currentPlayerId;
+            hostId = saved.hostId;
+            hostToken = saved.hostToken;
+
+            socket.emit("join-game-room", gameCode, currentPlayerId);
+
+            movieForm.classList.add("hidden");
+            joinForm.classList.add("hidden");
+
+            loadRoomLobby(gameCode);
+        }
+    } catch (error) {
+        console.error("Could not restore session:", error);
+    }
 }

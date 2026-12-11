@@ -21,6 +21,7 @@ const REVEAL_DURATION_SECONDS = 10;
 const FINISHED_ROOM_TTL_MS = 10 * 60 * 1000;   // 10 minutes
 const MAX_ROOM_AGE_MS = 3 * 60 * 60 * 1000;    // 3 hours
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;     // check every 5 minutes
+const DISCONNECT_GRACE_MS = 15 * 1000;  // wait 15 seconds before removing a player
 const rooms = new Map();
 
 const FRAMES_DIR = path.join(__dirname, "public", "frames");
@@ -491,7 +492,8 @@ app.post("/api/generate-movies", async function (request, response) {
                     isHost: true,
                     score: 0,
                     correctTimeMs: 0,
-                    correctCount: 0
+                    correctCount: 0,
+                    connected: true
                 }
             ],
             movies: movieList.movies,
@@ -561,7 +563,8 @@ app.post("/api/rooms/:gameCode/join", function (request, response) {
         isHost: false,
         score: 0,
         correctTimeMs: 0,
-        correctCount: 0
+        correctCount: 0,
+        connected: true
     });
     io.to(gameCode).emit("lobby-updated");
 
@@ -941,21 +944,88 @@ app.post("/api/rooms/:gameCode/next-round", function (request, response) {
 
 });
 
+// Runs when a player has been gone for longer than the grace period
+function handleDisconnect(gameCode, playerId) {
+    const room = rooms.get(gameCode);
+    if (!room) {
+        return;
+    }
+
+    const player = room.players.find(p => p.id === playerId);
+
+    // Player already left, or came back in time
+    if (!player || player.connected) {
+        return;
+    }
+
+    // Only the lobby is handled here (games in progress come in Change 23)
+    if (room.status !== "waiting") {
+        console.log(`${player.name} is disconnected in room ${gameCode}`);
+        return;
+    }
+
+    if (player.isHost) {
+        // Nobody can start the game without the host, so close the room
+        io.to(gameCode).emit("room-deleted");
+        rooms.delete(gameCode);
+        console.log(`Host left, room ${gameCode} deleted`);
+        return;
+    }
+
+    room.players = room.players.filter(p => p.id !== playerId);
+    io.to(gameCode).emit("lobby-updated");
+    console.log(`${player.name} removed from room ${gameCode}`);
+}
+
 // Handle Socket.IO connections
 io.on("connection", (socket) => {
     console.log("A player connected:", socket.id);
 
     // Player joins a game room
-    socket.on("join-game-room", (gameCode) => {
-        socket.join(gameCode);
+    socket.on("join-game-room", (gameCode, playerId) => {
+        const code = String(gameCode).toUpperCase();
+        socket.join(code);
 
-        console.log(
-            `Socket ${socket.id} joined game room ${gameCode}`
-        );
+        // Remember who this socket belongs to
+        const room = rooms.get(code);
+        const player = room?.players.find(p => p.id === playerId);
+
+        if (player) {
+            player.connected = true;
+            player.socketId = socket.id;
+            clearTimeout(player.disconnectTimer);
+
+            socket.data.gameCode = code;
+            socket.data.playerId = playerId;
+        }
+
+        console.log(`Socket ${socket.id} joined game room ${code}`);
     });
 
     socket.on("disconnect", () => {
         console.log("A player disconnected:", socket.id);
+
+        const { gameCode, playerId } = socket.data;
+        if (!gameCode || !playerId) {
+            return;
+        }
+
+        const room = rooms.get(gameCode);
+        const player = room?.players.find(p => p.id === playerId);
+        if (!player) {
+            return;
+        }
+
+        // The player already has a newer connection (e.g. after a page change)
+        if (player.socketId !== socket.id) {
+            return;
+        }
+
+        player.connected = false;
+        clearTimeout(player.disconnectTimer);
+        player.disconnectTimer = setTimeout(function () {
+            handleDisconnect(gameCode, playerId);
+        }, DISCONNECT_GRACE_MS);
     });
 });
 
