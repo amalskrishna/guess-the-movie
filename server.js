@@ -206,6 +206,20 @@ function advanceRound(gameCode, room) {
     return "next";
 }
 
+// Make titles comparable: lowercase, no punctuation, no leading "the"
+function normalizeTitle(text) {
+    return text
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .replace(/^the /, "");
+}
+
+function isCorrectGuess(guess, title) {
+    return normalizeTitle(guess) === normalizeTitle(title);
+}
+
 // End the current round (called when everyone guessed or the timer runs out)
 function endRound(gameCode, room) {
 
@@ -221,12 +235,30 @@ function endRound(gameCode, room) {
     // Reveal the correct movie and everyone's guesses
     const movie = room.movies[room.currentMovieIndex];
 
+    // Check each guess and award points
+    const results = room.guesses.map(g => {
+        const player = room.players.find(p => p.id === g.playerId);
+        const correct = isCorrectGuess(g.guess, movie.title);
+
+        if (player && correct) {
+            player.score += 1;
+        }
+
+        return {
+            playerName: player ? player.name : "Unknown",
+            guess: g.guess,
+            correct: correct
+        };
+    });
+
     io.to(gameCode).emit("round-ended", {
         title: movie.title,
         year: movie.year,
-        guesses: room.guesses.map(g => ({
-            playerName: room.players.find(p => p.id === g.playerId)?.name || "Unknown",
-            guess: g.guess
+        guesses: results,
+        scores: room.players.map(p => ({
+            id: p.id,
+            name: p.name,
+            score: p.score
         })),
         revealSeconds: REVEAL_DURATION_SECONDS
     });
@@ -420,7 +452,8 @@ app.post("/api/generate-movies", async function (request, response) {
                 {
                     id: hostId,
                     name: hostName.trim(),
-                    isHost: true
+                    isHost: true,
+                    score: 0
                 }
             ],
             movies: movieList.movies,
@@ -486,7 +519,8 @@ app.post("/api/rooms/:gameCode/join", function (request, response) {
     room.players.push({
         id: playerId,
         name: playerName.trim(),
-        isHost: false
+        isHost: false,
+        score: 0
     });
     io.to(gameCode).emit("lobby-updated");
 
@@ -576,11 +610,31 @@ app.get("/api/rooms/:gameCode", function (request, response) {
         players: room.players.map(player => ({
             id: player.id,
             name: player.name,
-            isHost: player.isHost
+            isHost: player.isHost,
+            score: player.score
         }))
     });
 });
 
+// Final results (only available once the game has finished)
+app.get("/api/rooms/:gameCode/results", function (request, response) {
+    const gameCode = request.params.gameCode.toUpperCase();
+    const room = rooms.get(gameCode);
+
+    if (!room) {
+        return response.status(404).json({ error: "Room not found." });
+    }
+
+    if (room.status !== "finished") {
+        return response.status(400).json({ error: "The game has not finished yet." });
+    }
+
+    const scores = room.players
+        .map(p => ({ name: p.name, score: p.score }))
+        .sort((a, b) => b.score - a.score);
+
+    response.json({ success: true, scores: scores });
+});
 
 // Start a game
 app.post("/api/rooms/:gameCode/start", function (request, response) {

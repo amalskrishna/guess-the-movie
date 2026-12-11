@@ -29,6 +29,27 @@ function startCountdown(seconds, label) {
         timerElement.textContent = `${label}: ${remaining}s`;
     }, 1000);
 }
+
+function renderPlayerList(players) {
+    const list = document.getElementById("game-player-list");
+    if (!list) {
+        return;
+    }
+
+    list.innerHTML = "";
+
+    players.forEach(function (player) {
+        const li = document.createElement("li");
+        li.textContent = `${player.name}: ${player.score} pts`;
+
+        if (player.id === currentSelectorId) {
+            li.textContent += " (Selecting)";
+        }
+
+        list.appendChild(li);
+    });
+}
+
 const urlParams = new URLSearchParams(window.location.search);
 const roomCodeFromUrl = urlParams.get("room");
 const playerIdFromUrl = urlParams.get("player");
@@ -96,7 +117,7 @@ socket.on("round-ended", (data) => {
 
     data.guesses.forEach(function (g) {
         const li = document.createElement("li");
-        li.textContent = `${g.playerName}: ${g.guess}`;
+        li.textContent = `${g.playerName}: ${g.guess} ${g.correct ? "✓" : "✗"}`;
         guessList.appendChild(li);
     });
 
@@ -105,8 +126,19 @@ socket.on("round-ended", (data) => {
 
     document.getElementById("answer-reveal").classList.remove("hidden");
 
+    renderPlayerList(data.scores);
     // Count down to the next round
     startCountdown(data.revealSeconds, "Next round in");
+});
+
+socket.on("game-finished", () => {
+    // Only the game page redirects
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    clearInterval(countdownInterval);
+    window.location.href = `/leaderboard.html?room=${gameCode}&player=${currentPlayerId}`;
 });
 
 socket.on("round-started", (data) => {
@@ -298,20 +330,7 @@ async function loadGameState() {
         }
 
         currentSelectorId = data.currentSelectorId;
-        const gamePlayerList = document.getElementById("game-player-list");
-
-        gamePlayerList.innerHTML = "";
-
-        data.players.forEach(player => {
-            const li = document.createElement("li");
-            li.textContent = player.name;
-
-            if (player.id === data.currentSelectorId) {
-                li.textContent += " (Selecting)";
-            }
-
-            gamePlayerList.appendChild(li);
-        });
+        renderPlayerList(data.players);
         document.getElementById("game-round").textContent =
             `Round ${data.currentRound} of ${data.totalRounds}`;
         const selectorElement = document.getElementById("timestamp-section");
@@ -685,5 +704,56 @@ if (copyCodeButton) {
         } catch (error) {
             alert("Unable to copy room code.");
         }
+    });
+}
+
+async function loadResults() {
+    try {
+        const response = await fetch(`/api/rooms/${gameCode}/results`);
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.error || "Unable to load results.");
+        }
+
+        // Fill the table
+        const body = document.getElementById("leaderboard-body");
+        body.innerHTML = "";
+
+        data.scores.forEach(function (player, index) {
+            const row = document.createElement("tr");
+
+            [index + 1, player.name, player.score, "-"].forEach(function (value) {
+                const cell = document.createElement("td");
+                cell.textContent = value;
+                row.appendChild(cell);
+            });
+
+            body.appendChild(row);
+        });
+
+        // Winner (handles ties)
+        const topScore = data.scores[0].score;
+        const winners = data.scores
+            .filter(p => p.score === topScore)
+            .map(p => p.name);
+
+        document.getElementById("winner-name").textContent =
+            winners.join(" & ");
+
+    } catch (error) {
+        console.error("Results error:", error);
+        document.getElementById("winner-name").textContent = error.message;
+    }
+}
+
+if (document.getElementById("leaderboard-body")) {
+    loadResults();
+}
+
+const returnHomeButton = document.getElementById("return-home-button");
+if (returnHomeButton) {
+    returnHomeButton.addEventListener("click", function () {
+        window.location.href = "/";
     });
 }
