@@ -15,10 +15,21 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 const PORT = 3000;
-const ROUND_DURATION_SECONDS = 15;
-const REVEAL_DURATION_SECONDS = 6;
+const ROUND_DURATION_SECONDS = 30;
+const REVEAL_DURATION_SECONDS = 10;
+
+const FINISHED_ROOM_TTL_MS = 10 * 60 * 1000;   // 10 minutes
+const MAX_ROOM_AGE_MS = 3 * 60 * 60 * 1000;    // 3 hours
+const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;     // check every 5 minutes
+const DISCONNECT_GRACE_MS = 15 * 1000;  // wait 15 seconds before removing a player
 const rooms = new Map();
-fs.mkdirSync(path.join(__dirname, "public", "frames"), {recursive: true});
+
+const FRAMES_DIR = path.join(__dirname, "public", "frames");
+fs.mkdirSync(FRAMES_DIR, { recursive: true });
+// Remove screenshots left over from before the last restart
+fs.readdirSync(FRAMES_DIR)
+    .filter(file => file.includes("-round"))
+    .forEach(file => fs.unlinkSync(path.join(FRAMES_DIR, file)));
 
 app.use(express.json());
 app.use(express.static("public"));
@@ -117,12 +128,35 @@ async function captureMovieFrame(query, year, timestamp, fileName = "captured-fr
             state: "visible"
         });
 
-        // Seek to timestamp
+        // Wait until the video knows its own length (give up after 10 seconds)
+        await videoPlayer.evaluate(async (video) => {
+            if (video.readyState >= 1) {
+                return;
+            }
+
+            await new Promise((resolve, reject) => {
+                video.addEventListener("loadedmetadata", resolve, { once: true });
+                video.addEventListener("error", reject, { once: true });
+                setTimeout(resolve, 10000);
+            });
+        });
+
+        // If the chosen time is past the end, use a point 5 seconds before the end
+        const duration = await videoPlayer.evaluate(video => video.duration);
+        let seekSeconds = seconds;
+
+        if (Number.isFinite(duration)) {
+            seekSeconds = Math.min(seconds, Math.max(duration - 5, 0));
+        }
+
+        console.log(`Video length: ${duration}s, requested: ${seconds}s, using: ${seekSeconds}s`);
+
+        // Seek to the timestamp
         await videoPlayer.evaluate((video, time) => {
             video.currentTime = time;
-        }, seconds);
+        }, seekSeconds);
 
-        console.log(`Video jumping to ${timestamp}...`);
+        console.log(`Video jumping to ${seekSeconds}s...`);
 
         // Wait until the video finishes seeking and has a frame available
         await videoPlayer.evaluate(async (video) => {
@@ -143,7 +177,7 @@ async function captureMovieFrame(query, year, timestamp, fileName = "captured-fr
             });
         });
 
-        console.log(`Video jumped to ${timestamp}!`);
+        console.log(`Video jumped to ${seekSeconds}s!`);
 
 
         // Hide player controls
@@ -184,6 +218,7 @@ function advanceRound(gameCode, room) {
     // Last movie reached: finish the game
     if (room.currentMovieIndex >= room.movies.length - 1) {
         room.status = "finished";
+        room.finishedAt = Date.now();
         io.to(gameCode).emit("game-finished");
         return "finished";
     }
@@ -206,6 +241,20 @@ function advanceRound(gameCode, room) {
     return "next";
 }
 
+// Make titles comparable: lowercase, no punctuation, no leading "the"
+function normalizeTitle(text) {
+    return text
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .replace(/^the /, "");
+}
+
+function isCorrectGuess(guess, title) {
+    return normalizeTitle(guess) === normalizeTitle(title);
+}
+
 // End the current round (called when everyone guessed or the timer runs out)
 function endRound(gameCode, room) {
 
@@ -221,12 +270,32 @@ function endRound(gameCode, room) {
     // Reveal the correct movie and everyone's guesses
     const movie = room.movies[room.currentMovieIndex];
 
+    // Check each guess and award points
+    const results = room.guesses.map(g => {
+        const player = room.players.find(p => p.id === g.playerId);
+        const correct = isCorrectGuess(g.guess, movie.title);
+
+        if (player && correct) {
+            player.score += 1;
+            player.correctTimeMs += g.timeMs;
+            player.correctCount += 1;
+        }
+
+        return {
+            playerName: player ? player.name : "Unknown",
+            guess: g.guess,
+            correct: correct
+        };
+    });
+
     io.to(gameCode).emit("round-ended", {
         title: movie.title,
         year: movie.year,
-        guesses: room.guesses.map(g => ({
-            playerName: room.players.find(p => p.id === g.playerId)?.name || "Unknown",
-            guess: g.guess
+        guesses: results,
+        scores: room.players.map(p => ({
+            id: p.id,
+            name: p.name,
+            score: p.score
         })),
         revealSeconds: REVEAL_DURATION_SECONDS
     });
@@ -420,14 +489,19 @@ app.post("/api/generate-movies", async function (request, response) {
                 {
                     id: hostId,
                     name: hostName.trim(),
-                    isHost: true
+                    isHost: true,
+                    score: 0,
+                    correctTimeMs: 0,
+                    correctCount: 0,
+                    connected: true
                 }
             ],
             movies: movieList.movies,
             guesses: [],
             currentMovieIndex: 0,
             currentSelectorIndex: 0,
-            status: "waiting"
+            status: "waiting",
+            createdAt: Date.now()
         });
 
         // Send game code to frontend
@@ -486,7 +560,11 @@ app.post("/api/rooms/:gameCode/join", function (request, response) {
     room.players.push({
         id: playerId,
         name: playerName.trim(),
-        isHost: false
+        isHost: false,
+        score: 0,
+        correctTimeMs: 0,
+        correctCount: 0,
+        connected: true
     });
     io.to(gameCode).emit("lobby-updated");
 
@@ -576,11 +654,44 @@ app.get("/api/rooms/:gameCode", function (request, response) {
         players: room.players.map(player => ({
             id: player.id,
             name: player.name,
-            isHost: player.isHost
+            isHost: player.isHost,
+            score: player.score
         }))
     });
 });
 
+// Final results (only available once the game has finished)
+app.get("/api/rooms/:gameCode/results", function (request, response) {
+    const gameCode = request.params.gameCode.toUpperCase();
+    const room = rooms.get(gameCode);
+
+    if (!room) {
+        return response.status(404).json({ error: "Room not found." });
+    }
+
+    if (room.status !== "finished") {
+        return response.status(400).json({ error: "The game has not finished yet." });
+    }
+
+    const scores = room.players
+        .map(p => ({
+            name: p.name,
+            score: p.score,
+            avgSeconds: p.correctCount > 0
+                ? p.correctTimeMs / p.correctCount / 1000
+                : null
+        }))
+        .sort((a, b) => {
+            // Higher score first
+            if (b.score !== a.score) {
+                return b.score - a.score;
+            }
+            // Same score: faster average time first (no time goes last)
+            return (a.avgSeconds ?? Infinity) - (b.avgSeconds ?? Infinity);
+        });
+
+    response.json({ success: true, scores: scores });
+});
 
 // Start a game
 app.post("/api/rooms/:gameCode/start", function (request, response) {
@@ -709,6 +820,7 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
             `${gameCode}-round${room.currentMovieIndex + 1}`
         );
         room.selectedTimestamp = timestamp;
+        room.roundStartedAt = Date.now();
 
         // Start the guessing timer
         const roundAtStart = room.currentMovieIndex;
@@ -776,7 +888,8 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
 
     room.guesses.push({
         playerId: playerId,
-        guess: guess.trim()
+        guess: guess.trim(),
+        timeMs: Date.now() - room.roundStartedAt
     });
     io.to(gameCode).emit("guess-submitted", {
         playerId: playerId
@@ -831,23 +944,133 @@ app.post("/api/rooms/:gameCode/next-round", function (request, response) {
 
 });
 
+// Runs when a player has been gone for longer than the grace period
+function handleDisconnect(gameCode, playerId) {
+    const room = rooms.get(gameCode);
+    if (!room) {
+        return;
+    }
+
+    const player = room.players.find(p => p.id === playerId);
+
+    // Player already left, or came back in time
+    if (!player || player.connected) {
+        return;
+    }
+
+    // Only the lobby is handled here (games in progress come in Change 23)
+    if (room.status !== "waiting") {
+        console.log(`${player.name} is disconnected in room ${gameCode}`);
+        return;
+    }
+
+    if (player.isHost) {
+        // Nobody can start the game without the host, so close the room
+        io.to(gameCode).emit("room-deleted");
+        rooms.delete(gameCode);
+        console.log(`Host left, room ${gameCode} deleted`);
+        return;
+    }
+
+    room.players = room.players.filter(p => p.id !== playerId);
+    io.to(gameCode).emit("lobby-updated");
+    console.log(`${player.name} removed from room ${gameCode}`);
+}
+
 // Handle Socket.IO connections
 io.on("connection", (socket) => {
     console.log("A player connected:", socket.id);
 
     // Player joins a game room
-    socket.on("join-game-room", (gameCode) => {
-        socket.join(gameCode);
+    socket.on("join-game-room", (gameCode, playerId) => {
+        const code = String(gameCode).toUpperCase();
+        socket.join(code);
 
-        console.log(
-            `Socket ${socket.id} joined game room ${gameCode}`
-        );
+        // Remember who this socket belongs to
+        const room = rooms.get(code);
+        const player = room?.players.find(p => p.id === playerId);
+
+        if (player) {
+            player.connected = true;
+            player.socketId = socket.id;
+            clearTimeout(player.disconnectTimer);
+
+            socket.data.gameCode = code;
+            socket.data.playerId = playerId;
+        }
+
+        console.log(`Socket ${socket.id} joined game room ${code}`);
     });
 
     socket.on("disconnect", () => {
         console.log("A player disconnected:", socket.id);
+
+        const { gameCode, playerId } = socket.data;
+        if (!gameCode || !playerId) {
+            return;
+        }
+
+        const room = rooms.get(gameCode);
+        const player = room?.players.find(p => p.id === playerId);
+        if (!player) {
+            return;
+        }
+
+        // The player already has a newer connection (e.g. after a page change)
+        if (player.socketId !== socket.id) {
+            return;
+        }
+
+        player.connected = false;
+        clearTimeout(player.disconnectTimer);
+        player.disconnectTimer = setTimeout(function () {
+            handleDisconnect(gameCode, playerId);
+        }, DISCONNECT_GRACE_MS);
     });
 });
+
+// Delete the screenshots that belong to one room
+function deleteRoomFrames(gameCode) {
+    fs.readdir(FRAMES_DIR, (error, files) => {
+        if (error) {
+            console.error("Could not read frames folder:", error);
+            return;
+        }
+
+        files
+            .filter(file => file.startsWith(`${gameCode}-round`))
+            .forEach(file => {
+                fs.unlink(path.join(FRAMES_DIR, file), (unlinkError) => {
+                    if (unlinkError) {
+                        console.error("Could not delete frame:", file, unlinkError);
+                    }
+                });
+            });
+    });
+}
+
+// Remove finished and abandoned rooms
+function cleanupRooms() {
+    const now = Date.now();
+
+    for (const [gameCode, room] of rooms) {
+        const finishedLongAgo =
+            room.status === "finished" &&
+            now - room.finishedAt > FINISHED_ROOM_TTL_MS;
+
+        const tooOld = now - room.createdAt > MAX_ROOM_AGE_MS;
+
+        if (finishedLongAgo || tooOld) {
+            clearTimeout(room.roundTimer);
+            clearTimeout(room.revealTimer);
+            deleteRoomFrames(gameCode);
+            rooms.delete(gameCode);
+            console.log(`Cleaned up room ${gameCode}`);
+        }
+    }
+}
+
+setInterval(cleanupRooms, CLEANUP_INTERVAL_MS);
 
 server.listen(PORT, function () {
     console.log(`Server running at http://localhost:${PORT}`);
