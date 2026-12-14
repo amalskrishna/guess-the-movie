@@ -98,10 +98,13 @@ socket.on("room-deleted", () => {
     window.location.href = "/";
 });
 socket.on("timestamp-submitted", (data) => {
+    if (!document.getElementById("game-round")){
+        return;
+    }
     console.log("Timestamp selected:", data.timestamp);
     const movieFrame = document.getElementById("movie-frame");
     if(movieFrame){
-        movieFrame.src=data.framePath;
+        movieFrame.src = data.framePath + "?t=" + Date.now();
     }
     const timestampSection = document.getElementById("timestamp-section");
     const guessSection = document.getElementById("guess-section");
@@ -186,6 +189,11 @@ socket.on("round-started", (data) => {
     timestampButton.disabled = false;
     timestampButton.textContent = "Submit Timestamp";
 
+    // Put the slider back to the start
+    if (timestampSlider) {
+        timestampSlider.value = 0;
+        updateSelectedTimestamp();
+    }
     // Reload the round number, selector name, and who sees the slider
     loadGameState();
 });
@@ -371,28 +379,29 @@ async function loadGameState() {
             selectorMessage.textContent =
                 `Waiting for ${data.currentSelectorName} to select a timestamp...`;
         }
-
-        const timestampSlider = document.getElementById("timestamp-slider");
-        const selectedTimestamp = document.getElementById("selected-timestamp");
-
-        if (timestampSlider && selectedTimestamp) {
-            timestampSlider.addEventListener("input", function () {
-                const totalSeconds = Number(timestampSlider.value);
-
-                const hours = Math.floor(totalSeconds / 3600);
-                const minutes = Math.floor((totalSeconds % 3600) / 60);
-                const seconds = totalSeconds % 60;
-
-                selectedTimestamp.textContent =
-                    `${String(hours).padStart(2, "0")}:` +
-                    `${String(minutes).padStart(2, "0")}:` +
-                    `${String(seconds).padStart(2, "0")}`;
-            });
-        }
     } catch (error) {
         console.error("Game loading error:", error);
         alert(error.message);
     }
+}
+const timestampSlider = document.getElementById("timestamp-slider");
+const selectedTimestamp = document.getElementById("selected-timestamp");
+
+function updateSelectedTimestamp() {
+    const totalSeconds = Number(timestampSlider.value);
+
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    selectedTimestamp.textContent =
+        `${String(hours).padStart(2, "0")}:` +
+        `${String(minutes).padStart(2, "0")}:` +
+        `${String(seconds).padStart(2, "0")}`;
+}
+
+if (timestampSlider && selectedTimestamp) {
+    timestampSlider.addEventListener("input", updateSelectedTimestamp);
 }
 
 const submitTimestampButton = document.getElementById("submit-timestamp-button");
@@ -606,43 +615,6 @@ startGameButton.addEventListener("click", async function () {
     } catch (error) {
         alert(error.message);
     }
-});
-}
-
-const nextRoundButton = document.getElementById("next-round-button");
-if(nextRoundButton){
-nextRoundButton.addEventListener("click", async function () {
-
-    try {
-        nextRoundButton.disabled = true;
-        nextRoundButton.textContent = "Loading...";
-
-        const response = await fetch(`/api/rooms/${gameCode}/next-round`, {
-            method: "POST"
-        });
-
-        const data = await response.json();
-
-        if (!response.ok) {
-            throw new Error(data.error || "Unable to advance round.");
-        }
-
-        console.log("Next round:", data);
-
-        // Refresh the lobby
-        await loadRoomLobby(gameCode);
-
-    } catch (error) {
-
-        alert(error.message);
-
-    } finally {
-
-        nextRoundButton.disabled = false;
-        nextRoundButton.textContent = "Next Round";
-
-    }
-
 });
 }
 

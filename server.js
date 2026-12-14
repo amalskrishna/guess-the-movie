@@ -362,118 +362,140 @@ app.get("/api/test-gemini", async function (request, response) {
     }
 });
 
+// Ask Gemini for a movie list and check that it is valid
+async function generateMovieList(prompt, count) {
+    const strategies = [
+        "Explore lesser-known but highly relevant movies.",
+        "Prioritize movies from different decades.",
+        "Focus on critically acclaimed movies.",
+        "Include more international cinema where relevant.",
+        "Explore different directors and subgenres.",
+        "Balance popular hits with hidden gems.",
+        "Choose a fresh mix rather than the obvious choices."
+    ];
+
+    const variationStrategy = strategies[
+        Math.floor(Math.random() * strategies.length)
+    ];
+
+    const result = await ai.models.generateContent({
+        model: "gemini-3.5-flash-lite",
+        config: {
+            responseMimeType: "application/json"
+        },
+        contents: `
+            Selection strategy for this generation:
+            ${variationStrategy}
+            Follow this strategy while keeping every movie relevant to the request.
+            Generate exactly ${count} movies based on this request:
+            "${prompt}"
+
+            MOVIE RULES:
+            1. Include only real, officially released theatrical movies.
+            2. Do not include TV shows, web series, documentaries, or unreleased movies.
+            3. Do not include duplicate movies.
+            4. Use the original theatrical release year.
+            5. Ensure every movie genuinely matches the requested genre or collection.
+            6. For collections such as MCU or DCU, include only movies belonging to that collection.
+            7. If the request is broad, select movies from different eras, directors, and subgenres.
+            8. If the request is specific, prioritize relevance over variety.
+
+            VARIETY RULES:
+            1. Make each generation somewhat different from previous generations.
+            2. Avoid repeatedly choosing only the most famous or obvious movies.
+            3. Include a mix of popular and less commonly suggested movies when appropriate.
+            4. Vary the selection while keeping every movie relevant to the request.
+            5. Do not deliberately choose obscure or unrelated movies just to create variety.
+
+            OUTPUT RULES:
+            Return exactly ${count} movies.
+            Return ONLY valid JSON in this format:
+            {
+                "movies": [
+                    {
+                        "title": "Interstellar",
+                        "year": 2014
+                    }
+                ]
+            }
+            Do not include explanations, comments, or Markdown.
+        `
+    });
+
+    const movieList = JSON.parse(result.text);
+
+    // Check that the movies property is an array
+    if (!movieList.movies || !Array.isArray(movieList.movies)) {
+        throw new Error("Invalid movie list format.");
+    }
+
+    // Check the requested number of movies
+    if (movieList.movies.length !== count) {
+        throw new Error(`Expected ${count} movies, but received ${movieList.movies.length}.`);
+    }
+
+    // Check each movie's title and release year
+    for (const movie of movieList.movies) {
+        if (
+            typeof movie.title !== "string" ||
+            movie.title.trim() === "" ||
+            !Number.isInteger(movie.year) ||
+            movie.year < 1888 ||
+            movie.year > new Date().getFullYear() + 1
+        ) {
+            throw new Error("A movie has an invalid title or release year.");
+        }
+    }
+
+    // Check for duplicate movie titles
+    const titles = movieList.movies.map(movie =>
+        movie.title.trim().toLowerCase()
+    );
+
+    if (new Set(titles).size !== titles.length) {
+        throw new Error("Gemini returned duplicate movies.");
+    }
+
+    // Everything is valid, so now it is safe to shuffle
+    for (let i = movieList.movies.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+
+        [movieList.movies[i], movieList.movies[j]] =
+            [movieList.movies[j], movieList.movies[i]];
+    }
+
+    return movieList.movies;
+}
+
+// Try up to 3 times before giving up
+async function generateMovieListWithRetry(prompt, count, maxAttempts = 3) {
+    let lastError;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            return await generateMovieList(prompt, count);
+        } catch (error) {
+            lastError = error;
+            console.log(`Movie generation attempt ${attempt} failed: ${error.message}`);
+        }
+    }
+
+    throw lastError;
+}
 
 app.post("/api/generate-movies", async function (request, response) {
     try {
         const { hostName, prompt, count } = request.body;
-        const strategies = [
-            "Explore lesser-known but highly relevant movies.",
-            "Prioritize movies from different decades.",
-            "Focus on critically acclaimed movies.",
-            "Include more international cinema where relevant.",
-            "Explore different directors and subgenres.",
-            "Balance popular hits with hidden gems.",
-            "Choose a fresh mix rather than the obvious choices."
-        ];
-
-        const variationStrategy = strategies[
-            Math.floor(Math.random() * strategies.length)
-        ];
         if (!Number.isInteger(count) || count < 1 || count > 30) {
             return response.status(400).json({
                 error: "Movie count must be between 1 and 30."
             });
         }
-
-        const result = await ai.models.generateContent({
-            model: "gemini-3.5-flash-lite",
-            
-            contents: `
-                Selection strategy for this generation:
-                ${variationStrategy}
-                Follow this strategy while keeping every movie relevant to the request.
-                Generate exactly ${count} movies based on this request:
-                "${prompt}"
-
-                MOVIE RULES:
-                1. Include only real, officially released theatrical movies.
-                2. Do not include TV shows, web series, documentaries, or unreleased movies.
-                3. Do not include duplicate movies.
-                4. Use the original theatrical release year.
-                5. Ensure every movie genuinely matches the requested genre or collection.
-                6. For collections such as MCU or DCU, include only movies belonging to that collection.
-                7. If the request is broad, select movies from different eras, directors, and subgenres.
-                8. If the request is specific, prioritize relevance over variety.
-                
-                VARIETY RULES:
-                1. Make each generation somewhat different from previous generations.
-                2. Avoid repeatedly choosing only the most famous or obvious movies.
-                3. Include a mix of popular and less commonly suggested movies when appropriate.
-                4. Vary the selection while keeping every movie relevant to the request.
-                5. Do not deliberately choose obscure or unrelated movies just to create variety.
-
-                OUTPUT RULES:
-                Return exactly ${count} movies.
-                Return ONLY valid JSON in this format:
-                {
-                    "movies": [
-                        {
-                            "title": "Interstellar",
-                            "year": 2014
-                        }
-                    ]
-                }
-                Do not include explanations, comments, or Markdown.
-            `
-
-        });
-
-        const movieList = JSON.parse(result.text);
-        // Randomize movie order
-        for (let i = movieList.movies.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-
-            [movieList.movies[i], movieList.movies[j]] =
-                [movieList.movies[j], movieList.movies[i]];
-        }
-
-        console.log(movieList);
-
-        // Check that the movies property is an array
-        if (!movieList.movies || !Array.isArray(movieList.movies)) {
-            throw new Error("Invalid movie list format.");
-        }
-
-        // Check the requested number of movies
-        if (movieList.movies.length !== count) {
-            throw new Error(`Expected ${count} movies, but received ${movieList.movies.length}.`);
-        }
-
-        // Check each movie's title and release year
-        for (const movie of movieList.movies) {
-            if (
-                typeof movie.title !== "string" ||
-                movie.title.trim() === "" ||
-                !Number.isInteger(movie.year) ||
-                movie.year < 1888 ||
-                movie.year > new Date().getFullYear() + 1
-            ) {
-                throw new Error("A movie has an invalid title or release year.");
-            }
-        }
-
-        // Check for duplicate movie titles
-        const titles = movieList.movies.map(movie =>
-            movie.title.trim().toLowerCase()
-        );
-
-        if (new Set(titles).size !== titles.length) {
-            throw new Error("Gemini returned duplicate movies.");
-        }
-
+        const movies = await generateMovieListWithRetry(prompt, count);
 
         // Generate a unique ID for this movie list
         let gameCode;
+
         do{
             gameCode = Math.random().toString(36).substring(2,8).toUpperCase(); 
         }
@@ -496,7 +518,7 @@ app.post("/api/generate-movies", async function (request, response) {
                     connected: true
                 }
             ],
-            movies: movieList.movies,
+            movies: movies,
             guesses: [],
             currentMovieIndex: 0,
             currentSelectorIndex: 0,
@@ -511,7 +533,7 @@ app.post("/api/generate-movies", async function (request, response) {
             gameCode: gameCode,
             hostId: hostId,
             hostToken: hostToken,
-            totalMovies: movieList.movies.length
+            totalMovies: movies.length
         });
 
     } catch (error) {
@@ -809,6 +831,21 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
             error: "Invalid timestamp."
         });
     }
+    // A frame was already chosen for this round
+    if (room.selectedTimestamp !== null && room.selectedTimestamp !== undefined) {
+        return response.status(400).json({
+            error: "A timestamp was already selected for this round."
+        });
+    }
+
+    // Another capture is already running (the "occupied" sign)
+    if (room.capturing) {
+        return response.status(400).json({
+            error: "A frame is already being captured. Please wait."
+        });
+    }
+
+    room.capturing = true;
     const currentMovie = room.movies[room.currentMovieIndex];
     console.log("Current movie:", currentMovie.title, currentMovie.year);
 
@@ -850,6 +887,9 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
         response.status(500).json({
             error: "Could not capture the frame. Try a different timestamp."
         });
+    }
+    finally{
+        room.capturing = false;
     }
 });
 
@@ -902,46 +942,6 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
     if (room.guesses.length === room.players.length){
         endRound(gameCode, room);
     }
-});
-
-// Move to the next round
-app.post("/api/rooms/:gameCode/next-round", function (request, response) {
-
-    const gameCode = request.params.gameCode.toUpperCase();
-
-    // Find the room
-    const room = rooms.get(gameCode);
-
-    if (!room) {
-        return response.status(404).json({
-            error: "Room not found."
-        });
-    }
-
-    // Make sure the game has started
-    if (room.status !== "playing") {
-        return response.status(400).json({
-            error: "The game is not currently running."
-        });
-    }
-
-    const result = advanceRound(gameCode, room);
-
-    if (result === "finished") {
-        return response.json({
-            success: true,
-            message: "Game finished!",
-            status: room.status
-        });
-    }
-
-    response.json({
-        success: true,
-        message: "Next round started!",
-        round: room.currentMovieIndex + 1,
-        selectorId: room.currentSelectorId
-    });
-
 });
 
 // Runs when a player has been gone for longer than the grace period
