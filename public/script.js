@@ -104,7 +104,7 @@ socket.on("timestamp-submitted", (data) => {
     console.log("Timestamp selected:", data.timestamp);
     const movieFrame = document.getElementById("movie-frame");
     if(movieFrame){
-        movieFrame.src=data.framePath;
+        movieFrame.src = data.framePath + "?t=" + Date.now();
     }
     const timestampSection = document.getElementById("timestamp-section");
     const guessSection = document.getElementById("guess-section");
