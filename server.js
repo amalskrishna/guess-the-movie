@@ -809,6 +809,21 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
             error: "Invalid timestamp."
         });
     }
+    // A frame was already chosen for this round
+    if (room.selectedTimestamp !== null && room.selectedTimestamp !== undefined) {
+        return response.status(400).json({
+            error: "A timestamp was already selected for this round."
+        });
+    }
+
+    // Another capture is already running (the "occupied" sign)
+    if (room.capturing) {
+        return response.status(400).json({
+            error: "A frame is already being captured. Please wait."
+        });
+    }
+
+    room.capturing = true;
     const currentMovie = room.movies[room.currentMovieIndex];
     console.log("Current movie:", currentMovie.title, currentMovie.year);
 
@@ -850,6 +865,9 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
         response.status(500).json({
             error: "Could not capture the frame. Try a different timestamp."
         });
+    }
+    finally{
+        room.capturing = false;
     }
 });
 
