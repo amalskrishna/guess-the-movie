@@ -186,6 +186,11 @@ socket.on("round-started", (data) => {
     timestampButton.disabled = false;
     timestampButton.textContent = "Submit Timestamp";
 
+    // Put the slider back to the start
+    if (timestampSlider) {
+        timestampSlider.value = 0;
+        updateSelectedTimestamp();
+    }
     // Reload the round number, selector name, and who sees the slider
     loadGameState();
 });
@@ -371,28 +376,29 @@ async function loadGameState() {
             selectorMessage.textContent =
                 `Waiting for ${data.currentSelectorName} to select a timestamp...`;
         }
-
-        const timestampSlider = document.getElementById("timestamp-slider");
-        const selectedTimestamp = document.getElementById("selected-timestamp");
-
-        if (timestampSlider && selectedTimestamp) {
-            timestampSlider.addEventListener("input", function () {
-                const totalSeconds = Number(timestampSlider.value);
-
-                const hours = Math.floor(totalSeconds / 3600);
-                const minutes = Math.floor((totalSeconds % 3600) / 60);
-                const seconds = totalSeconds % 60;
-
-                selectedTimestamp.textContent =
-                    `${String(hours).padStart(2, "0")}:` +
-                    `${String(minutes).padStart(2, "0")}:` +
-                    `${String(seconds).padStart(2, "0")}`;
-            });
-        }
     } catch (error) {
         console.error("Game loading error:", error);
         alert(error.message);
     }
+}
+const timestampSlider = document.getElementById("timestamp-slider");
+const selectedTimestamp = document.getElementById("selected-timestamp");
+
+function updateSelectedTimestamp() {
+    const totalSeconds = Number(timestampSlider.value);
+
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    selectedTimestamp.textContent =
+        `${String(hours).padStart(2, "0")}:` +
+        `${String(minutes).padStart(2, "0")}:` +
+        `${String(seconds).padStart(2, "0")}`;
+}
+
+if (timestampSlider && selectedTimestamp) {
+    timestampSlider.addEventListener("input", updateSelectedTimestamp);
 }
 
 const submitTimestampButton = document.getElementById("submit-timestamp-button");
