@@ -98,6 +98,9 @@ socket.on("room-deleted", () => {
     window.location.href = "/";
 });
 socket.on("timestamp-submitted", (data) => {
+    if (!document.getElementById("game-round")){
+        return;
+    }
     console.log("Timestamp selected:", data.timestamp);
     const movieFrame = document.getElementById("movie-frame");
     if(movieFrame){
@@ -612,43 +615,6 @@ startGameButton.addEventListener("click", async function () {
     } catch (error) {
         alert(error.message);
     }
-});
-}
-
-const nextRoundButton = document.getElementById("next-round-button");
-if(nextRoundButton){
-nextRoundButton.addEventListener("click", async function () {
-
-    try {
-        nextRoundButton.disabled = true;
-        nextRoundButton.textContent = "Loading...";
-
-        const response = await fetch(`/api/rooms/${gameCode}/next-round`, {
-            method: "POST"
-        });
-
-        const data = await response.json();
-
-        if (!response.ok) {
-            throw new Error(data.error || "Unable to advance round.");
-        }
-
-        console.log("Next round:", data);
-
-        // Refresh the lobby
-        await loadRoomLobby(gameCode);
-
-    } catch (error) {
-
-        alert(error.message);
-
-    } finally {
-
-        nextRoundButton.disabled = false;
-        nextRoundButton.textContent = "Next Round";
-
-    }
-
 });
 }
 

@@ -904,46 +904,6 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
     }
 });
 
-// Move to the next round
-app.post("/api/rooms/:gameCode/next-round", function (request, response) {
-
-    const gameCode = request.params.gameCode.toUpperCase();
-
-    // Find the room
-    const room = rooms.get(gameCode);
-
-    if (!room) {
-        return response.status(404).json({
-            error: "Room not found."
-        });
-    }
-
-    // Make sure the game has started
-    if (room.status !== "playing") {
-        return response.status(400).json({
-            error: "The game is not currently running."
-        });
-    }
-
-    const result = advanceRound(gameCode, room);
-
-    if (result === "finished") {
-        return response.json({
-            success: true,
-            message: "Game finished!",
-            status: room.status
-        });
-    }
-
-    response.json({
-        success: true,
-        message: "Next round started!",
-        round: room.currentMovieIndex + 1,
-        selectorId: room.currentSelectorId
-    });
-
-});
-
 // Runs when a player has been gone for longer than the grace period
 function handleDisconnect(gameCode, playerId) {
     const room = rooms.get(gameCode);
