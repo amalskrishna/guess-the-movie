@@ -939,7 +939,7 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
         success: true,
         message: "Guess submitted successfully."
     });
-    if (room.guesses.length === room.players.length){
+    if (haveAllConnectedPlayersGuessed(room)){
         endRound(gameCode, room);
     }
 });
@@ -958,7 +958,20 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
 function getConnectedPlayers(room) {
     return room.players.filter(player => player.connected);
 }
+// True when every connected player has already submitted a guess
+function haveAllConnectedPlayersGuessed(room) {
+    const connectedPlayers = getConnectedPlayers(room);
 
+    // Nobody is connected, so there is nobody to wait for
+    // (other rules will handle this case later)
+    if (connectedPlayers.length === 0) {
+        return false;
+    }
+
+    return connectedPlayers.every(player =>
+        room.guesses.some(guess => guess.playerId === player.id)
+    );
+}
 
 // Runs when a player has been gone for longer than the grace period
 function handleDisconnect(gameCode, playerId) {
@@ -974,9 +987,22 @@ function handleDisconnect(gameCode, playerId) {
         return;
     }
 
-    // Only the lobby is handled here (games in progress come in Change 23)
+    // During a game: the round must not keep waiting for this player
     if (room.status !== "waiting") {
         console.log(`${player.name} is disconnected in room ${gameCode}`);
+
+        const frameIsShown =
+            room.selectedTimestamp !== null &&
+            room.selectedTimestamp !== undefined;
+
+        if (
+            room.status === "playing" &&
+            frameIsShown &&
+            !room.roundEnded &&
+            haveAllConnectedPlayersGuessed(room)
+        ) {
+            endRound(gameCode, room);
+        }
         return;
     }
 
