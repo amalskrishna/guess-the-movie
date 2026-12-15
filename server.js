@@ -306,7 +306,8 @@ function endRound(gameCode, room) {
         scores: room.players.map(p => ({
             id: p.id,
             name: p.name,
-            score: p.score
+            score: p.score,
+            connected: p.connected
         })),
         revealSeconds: REVEAL_DURATION_SECONDS
     });
@@ -688,7 +689,8 @@ app.get("/api/rooms/:gameCode", function (request, response) {
             id: player.id,
             name: player.name,
             isHost: player.isHost,
-            score: player.score
+            score: player.score,
+            connected: player.connected
         }))
     });
 });
@@ -1072,6 +1074,16 @@ io.on("connection", (socket) => {
             player.connected = true;
             player.socketId = socket.id;
             clearTimeout(player.disconnectTimer);
+            // Cancel a pending "left" message, or announce the return
+            clearTimeout(player.announceTimer);
+            if (player.announced) {
+                player.announced = false;
+                io.to(code).emit("player-status-changed", {
+                    playerId: player.id,
+                    playerName: player.name,
+                    connected: true
+                });
+            }
 
             socket.data.gameCode = code;
             socket.data.playerId = playerId;
@@ -1101,6 +1113,18 @@ io.on("connection", (socket) => {
 
         player.connected = false;
         clearTimeout(player.disconnectTimer);
+        // Announce it only if they are still gone after 3 seconds
+        clearTimeout(player.announceTimer);
+        player.announceTimer = setTimeout(function () {
+            if (!player.connected && room.status === "playing") {
+                player.announced = true;
+                io.to(gameCode).emit("player-status-changed", {
+                    playerId: player.id,
+                    playerName: player.name,
+                    connected: false
+                });
+            }
+        }, 3000);
         player.disconnectTimer = setTimeout(function () {
             handleDisconnect(gameCode, playerId);
         }, DISCONNECT_GRACE_MS);

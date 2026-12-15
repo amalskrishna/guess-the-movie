@@ -65,6 +65,9 @@ function renderPlayerList(players) {
         if (player.id === currentSelectorId) {
             li.textContent += " (Selecting)";
         }
+        if (player.connected === false){
+            li.textContent += " (Disconnected)";
+        }
 
         list.appendChild(li);
     });
@@ -206,6 +209,41 @@ socket.on("round-started", (data) => {
     }
     // Reload the round number, selector name, and who sees the slider
     loadGameState();
+});
+
+let statusMessageTimeout = null;
+
+socket.on("player-status-changed", async (data) => {
+    // Only the game page needs this
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    // Show a short message for 4 seconds
+    const message = document.getElementById("player-status-message");
+    if (message) {
+        message.textContent = data.connected
+            ? `${data.playerName} is back.`
+            : `${data.playerName} disconnected.`;
+
+        clearTimeout(statusMessageTimeout);
+        statusMessageTimeout = setTimeout(function () {
+            message.textContent = "";
+        }, 4000);
+    }
+
+    // Refresh only the player list
+    try {
+        const response = await fetch(`/api/rooms/${gameCode}`);
+        const room = await response.json();
+
+        if (response.ok) {
+            currentSelectorId = room.currentSelectorId;
+            renderPlayerList(room.players);
+        }
+    } catch (error) {
+        console.error("Could not refresh players:", error);
+    }
 });
 
 const form = document.getElementById("capture-form");
