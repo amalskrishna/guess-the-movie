@@ -165,6 +165,16 @@ socket.on("game-finished", () => {
     window.location.href = `/leaderboard.html?room=${gameCode}&player=${currentPlayerId}`;
 });
 
+socket.on("selector-changed", () => {
+    // Only the game page needs this
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    // Reload who the selector is, and show or hide the slider
+    loadGameState();
+});
+
 socket.on("round-started", (data) => {
     console.log("New round started:", data.round);
 

@@ -201,15 +201,16 @@ async function captureMovieFrame(query, year, timestamp, fileName = "captured-fr
 }
 
 function rotateTimestampSelector(room) {
+    // Look at each player after the current one, and take the first connected one
+    for (let i = 1; i <= room.players.length; i++) {
+        const index = (room.currentSelectorIndex + i) % room.players.length;
 
-    // Move to the next player
-    room.currentSelectorIndex =
-        (room.currentSelectorIndex + 1) % room.players.length;
-
-    // Store the next selector's ID
-    room.currentSelectorId =
-        room.players[room.currentSelectorIndex].id;
-
+        if (room.players[index].connected) {
+            room.currentSelectorIndex = index;
+            room.currentSelectorId = room.players[index].id;
+            return;
+        }
+    }
 }
 
 // Move the room to the next round (or finish the game)
@@ -994,7 +995,21 @@ function handleDisconnect(gameCode, playerId) {
         const frameIsShown =
             room.selectedTimestamp !== null &&
             room.selectedTimestamp !== undefined;
+        // The selector left before choosing a frame: hand over to someone else
+        const selectorLeftEarly =
+            room.status === "playing" &&
+            room.currentSelectorId === playerId &&
+            !frameIsShown &&
+            !room.capturing &&
+            !room.roundEnded;
 
+        if (selectorLeftEarly) {
+            rotateTimestampSelector(room);
+            io.to(gameCode).emit("selector-changed", {
+                selectorId: room.currentSelectorId
+            });
+            console.log(`Selector left room ${gameCode}, new selector chosen`);
+        }
         if (
             room.status === "playing" &&
             frameIsShown &&
