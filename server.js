@@ -213,14 +213,24 @@ function rotateTimestampSelector(room) {
     }
 }
 
+// End the game for everyone and stop all timers
+function finishGame(gameCode, room) {
+    clearTimeout(room.roundTimer);
+    clearTimeout(room.revealTimer);
+
+    room.roundEnded = true;
+    room.status = "finished";
+    room.finishedAt = Date.now();
+
+    io.to(gameCode).emit("game-finished");
+}
+
 // Move the room to the next round (or finish the game)
 function advanceRound(gameCode, room) {
 
     // Last movie reached: finish the game
     if (room.currentMovieIndex >= room.movies.length - 1) {
-        room.status = "finished";
-        room.finishedAt = Date.now();
-        io.to(gameCode).emit("game-finished");
+        finishGame(gameCode, room);
         return "finished";
     }
 
@@ -857,6 +867,12 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
             timestamp,
             `${gameCode}-round${room.currentMovieIndex + 1}`
         );
+        // The game ended while the frame was being captured
+        if (room.status !== "playing") {
+            return response.status(400).json({
+                error: "The game has ended."
+            });
+        }
         room.selectedTimestamp = timestamp;
         room.roundStartedAt = Date.now();
 
@@ -991,7 +1007,12 @@ function handleDisconnect(gameCode, playerId) {
     // During a game: the round must not keep waiting for this player
     if (room.status !== "waiting") {
         console.log(`${player.name} is disconnected in room ${gameCode}`);
-
+        // Too few players left to keep playing
+        if (room.status === "playing" && getConnectedPlayers(room).length < 2) {
+            finishGame(gameCode, room);
+            console.log(`Not enough players, game finished in room ${gameCode}`);
+            return;
+        }
         const frameIsShown =
             room.selectedTimestamp !== null &&
             room.selectedTimestamp !== undefined;
