@@ -944,6 +944,22 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
     }
 });
 
+/*
+ DISCONNECT RULES DURING A GAME
+ 1. A guesser leaves: the round does not wait for them. If every
+    CONNECTED player has guessed, the round ends.
+ 2. The selector leaves before choosing a frame: after the grace
+    period, skip to the next connected player.
+ 3. Fewer than 2 connected players: the game ends.
+ 4. The host leaves: the game continues (the host only matters
+    in the lobby).
+ 5. A player returns within the grace period: nothing changes.
+*/
+function getConnectedPlayers(room) {
+    return room.players.filter(player => player.connected);
+}
+
+
 // Runs when a player has been gone for longer than the grace period
 function handleDisconnect(gameCode, playerId) {
     const room = rooms.get(gameCode);
