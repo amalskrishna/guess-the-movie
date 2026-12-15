@@ -201,15 +201,28 @@ async function captureMovieFrame(query, year, timestamp, fileName = "captured-fr
 }
 
 function rotateTimestampSelector(room) {
+    // Look at each player after the current one, and take the first connected one
+    for (let i = 1; i <= room.players.length; i++) {
+        const index = (room.currentSelectorIndex + i) % room.players.length;
 
-    // Move to the next player
-    room.currentSelectorIndex =
-        (room.currentSelectorIndex + 1) % room.players.length;
+        if (room.players[index].connected) {
+            room.currentSelectorIndex = index;
+            room.currentSelectorId = room.players[index].id;
+            return;
+        }
+    }
+}
 
-    // Store the next selector's ID
-    room.currentSelectorId =
-        room.players[room.currentSelectorIndex].id;
+// End the game for everyone and stop all timers
+function finishGame(gameCode, room) {
+    clearTimeout(room.roundTimer);
+    clearTimeout(room.revealTimer);
 
+    room.roundEnded = true;
+    room.status = "finished";
+    room.finishedAt = Date.now();
+
+    io.to(gameCode).emit("game-finished");
 }
 
 // Move the room to the next round (or finish the game)
@@ -217,9 +230,7 @@ function advanceRound(gameCode, room) {
 
     // Last movie reached: finish the game
     if (room.currentMovieIndex >= room.movies.length - 1) {
-        room.status = "finished";
-        room.finishedAt = Date.now();
-        io.to(gameCode).emit("game-finished");
+        finishGame(gameCode, room);
         return "finished";
     }
 
@@ -856,6 +867,12 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
             timestamp,
             `${gameCode}-round${room.currentMovieIndex + 1}`
         );
+        // The game ended while the frame was being captured
+        if (room.status !== "playing") {
+            return response.status(400).json({
+                error: "The game has ended."
+            });
+        }
         room.selectedTimestamp = timestamp;
         room.roundStartedAt = Date.now();
 
@@ -939,10 +956,39 @@ app.post("/api/rooms/:gameCode/submit-guess", function (request, response) {
         success: true,
         message: "Guess submitted successfully."
     });
-    if (room.guesses.length === room.players.length){
+    if (haveAllConnectedPlayersGuessed(room)){
         endRound(gameCode, room);
     }
 });
+
+/*
+ DISCONNECT RULES DURING A GAME
+ 1. A guesser leaves: the round does not wait for them. If every
+    CONNECTED player has guessed, the round ends.
+ 2. The selector leaves before choosing a frame: after the grace
+    period, skip to the next connected player.
+ 3. Fewer than 2 connected players: the game ends.
+ 4. The host leaves: the game continues (the host only matters
+    in the lobby).
+ 5. A player returns within the grace period: nothing changes.
+*/
+function getConnectedPlayers(room) {
+    return room.players.filter(player => player.connected);
+}
+// True when every connected player has already submitted a guess
+function haveAllConnectedPlayersGuessed(room) {
+    const connectedPlayers = getConnectedPlayers(room);
+
+    // Nobody is connected, so there is nobody to wait for
+    // (other rules will handle this case later)
+    if (connectedPlayers.length === 0) {
+        return false;
+    }
+
+    return connectedPlayers.every(player =>
+        room.guesses.some(guess => guess.playerId === player.id)
+    );
+}
 
 // Runs when a player has been gone for longer than the grace period
 function handleDisconnect(gameCode, playerId) {
@@ -958,9 +1004,41 @@ function handleDisconnect(gameCode, playerId) {
         return;
     }
 
-    // Only the lobby is handled here (games in progress come in Change 23)
+    // During a game: the round must not keep waiting for this player
     if (room.status !== "waiting") {
         console.log(`${player.name} is disconnected in room ${gameCode}`);
+        // Too few players left to keep playing
+        if (room.status === "playing" && getConnectedPlayers(room).length < 2) {
+            finishGame(gameCode, room);
+            console.log(`Not enough players, game finished in room ${gameCode}`);
+            return;
+        }
+        const frameIsShown =
+            room.selectedTimestamp !== null &&
+            room.selectedTimestamp !== undefined;
+        // The selector left before choosing a frame: hand over to someone else
+        const selectorLeftEarly =
+            room.status === "playing" &&
+            room.currentSelectorId === playerId &&
+            !frameIsShown &&
+            !room.capturing &&
+            !room.roundEnded;
+
+        if (selectorLeftEarly) {
+            rotateTimestampSelector(room);
+            io.to(gameCode).emit("selector-changed", {
+                selectorId: room.currentSelectorId
+            });
+            console.log(`Selector left room ${gameCode}, new selector chosen`);
+        }
+        if (
+            room.status === "playing" &&
+            frameIsShown &&
+            !room.roundEnded &&
+            haveAllConnectedPlayersGuessed(room)
+        ) {
+            endRound(gameCode, room);
+        }
         return;
     }
 
