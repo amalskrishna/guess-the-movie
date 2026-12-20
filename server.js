@@ -56,21 +56,89 @@ function timestampToSeconds(timestamp) {
     throw new Error("Invalid timestamp format");
 }
 
+// One Chrome that is reused for every capture
+let sharedBrowser = null;
+let browserLaunching = null;
+
+async function getBrowser() {
+    // Reuse the browser if it is still open
+    if (sharedBrowser && sharedBrowser.isConnected()) {
+        return sharedBrowser;
+    }
+
+    // If another capture is already starting Chrome, wait for that one
+    if (!browserLaunching) {
+        console.log("launching n new chrome");
+        browserLaunching = chromium.launch({
+            channel: "chrome",
+            headless: false
+        }).then(function (browser) {
+            sharedBrowser = browser;
+
+            // If Chrome closes or crashes, forget it so we start a new one
+            browser.on("disconnected", function () {
+                if (sharedBrowser === browser) {
+                    sharedBrowser = null;
+                }
+            });
+
+            return browser;
+        }).finally(function () {
+            browserLaunching = null;
+        });
+    }
+
+    return browserLaunching;
+}
+
+// One window (page) that is reused for every capture
+let sharedContext = null;
+let sharedPage = null;
+
+async function getPage() {
+    const browser = await getBrowser();
+
+    if (!sharedContext) {
+        sharedContext = await browser.newContext();
+
+        // If it closes, forget it so a new one is made next time
+        sharedContext.on("close", function () {
+            sharedContext = null;
+            sharedPage = null;
+        });
+    }
+
+    if (!sharedPage || sharedPage.isClosed()) {
+        sharedPage = await sharedContext.newPage();
+    }
+
+    return sharedPage;
+}
+
+// Captures wait in line, because there is only one window
+let captureQueue = Promise.resolve();
+
+function captureMovieFrame(query, year, timestamp, fileName) {
+    const job = captureQueue.then(function () {
+        return doCaptureMovieFrame(query, year, timestamp, fileName);
+    });
+
+    // Keep the line moving even if this capture fails
+    captureQueue = job.catch(function () {});
+
+    return job;
+}
+
 // Reusable function to capture a movie frame
-async function captureMovieFrame(query, year, timestamp, fileName = "captured-frame") {
-    let browser;
+async function doCaptureMovieFrame(query, year, timestamp, fileName = "captured-frame") {
+    let page;
 
     try {
         const seconds = timestampToSeconds(timestamp);
 
-        browser = await chromium.launch({
-            channel: "chrome",
-            headless: false
-        });
+        page = await getPage();
 
-        const context = await browser.newContext();
-        const page = await context.newPage();
-
+        // Go back to the home page: this clears the old movie and old search
         await page.goto("https://cinejoy.pk/", {
             waitUntil: "domcontentloaded"
         });
@@ -191,13 +259,18 @@ async function captureMovieFrame(query, year, timestamp, fileName = "captured-fr
         });
 
         console.log("Screenshot captured!");
-
+        console.timeEnd("capture");
         return `/frames/${fileName}.png`;
+
+
     }
-    finally {
-        if (browser) {
-            await browser.close();
+    catch (error) {
+        // After a failure the page may be in a strange state: throw it away
+        if (page) {
+            await page.close().catch(function () {});
+            sharedPage = null;
         }
+        throw error;
     }
 }
 
@@ -1237,4 +1310,12 @@ setInterval(cleanupRooms, CLEANUP_INTERVAL_MS);
 
 server.listen(PORT, function () {
     console.log(`Server running at http://localhost:${PORT}`);
+});
+
+// Close the shared Chrome when you stop the server (Ctrl + C)
+process.on("SIGINT", async function () {
+    if (sharedBrowser) {
+        await sharedBrowser.close().catch(function () {});
+    }
+    process.exit(0);
 });
