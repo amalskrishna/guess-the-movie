@@ -17,6 +17,7 @@ const io = new Server(server);
 const PORT = 3000;
 const ROUND_DURATION_SECONDS = 30;
 const REVEAL_DURATION_SECONDS = 10;
+const SELECT_DURATION_SECONDS = 30;
 
 const FINISHED_ROOM_TTL_MS = 10 * 60 * 1000;   // 10 minutes
 const MAX_ROOM_AGE_MS = 3 * 60 * 60 * 1000;    // 3 hours
@@ -55,21 +56,89 @@ function timestampToSeconds(timestamp) {
     throw new Error("Invalid timestamp format");
 }
 
+// One Chrome that is reused for every capture
+let sharedBrowser = null;
+let browserLaunching = null;
+
+async function getBrowser() {
+    // Reuse the browser if it is still open
+    if (sharedBrowser && sharedBrowser.isConnected()) {
+        return sharedBrowser;
+    }
+
+    // If another capture is already starting Chrome, wait for that one
+    if (!browserLaunching) {
+        console.log("launching n new chrome");
+        browserLaunching = chromium.launch({
+            channel: "chrome",
+            headless: false
+        }).then(function (browser) {
+            sharedBrowser = browser;
+
+            // If Chrome closes or crashes, forget it so we start a new one
+            browser.on("disconnected", function () {
+                if (sharedBrowser === browser) {
+                    sharedBrowser = null;
+                }
+            });
+
+            return browser;
+        }).finally(function () {
+            browserLaunching = null;
+        });
+    }
+
+    return browserLaunching;
+}
+
+// One window (page) that is reused for every capture
+let sharedContext = null;
+let sharedPage = null;
+
+async function getPage() {
+    const browser = await getBrowser();
+
+    if (!sharedContext) {
+        sharedContext = await browser.newContext();
+
+        // If it closes, forget it so a new one is made next time
+        sharedContext.on("close", function () {
+            sharedContext = null;
+            sharedPage = null;
+        });
+    }
+
+    if (!sharedPage || sharedPage.isClosed()) {
+        sharedPage = await sharedContext.newPage();
+    }
+
+    return sharedPage;
+}
+
+// Captures wait in line, because there is only one window
+let captureQueue = Promise.resolve();
+
+function captureMovieFrame(query, year, timestamp, fileName) {
+    const job = captureQueue.then(function () {
+        return doCaptureMovieFrame(query, year, timestamp, fileName);
+    });
+
+    // Keep the line moving even if this capture fails
+    captureQueue = job.catch(function () {});
+
+    return job;
+}
+
 // Reusable function to capture a movie frame
-async function captureMovieFrame(query, year, timestamp, fileName = "captured-frame") {
-    let browser;
+async function doCaptureMovieFrame(query, year, timestamp, fileName = "captured-frame") {
+    let page;
 
     try {
         const seconds = timestampToSeconds(timestamp);
 
-        browser = await chromium.launch({
-            channel: "chrome",
-            headless: false
-        });
+        page = await getPage();
 
-        const context = await browser.newContext();
-        const page = await context.newPage();
-
+        // Go back to the home page: this clears the old movie and old search
         await page.goto("https://cinejoy.pk/", {
             waitUntil: "domcontentloaded"
         });
@@ -190,13 +259,18 @@ async function captureMovieFrame(query, year, timestamp, fileName = "captured-fr
         });
 
         console.log("Screenshot captured!");
-
+        console.timeEnd("capture");
         return `/frames/${fileName}.png`;
+
+
     }
-    finally {
-        if (browser) {
-            await browser.close();
+    catch (error) {
+        // After a failure the page may be in a strange state: throw it away
+        if (page) {
+            await page.close().catch(function () {});
+            sharedPage = null;
         }
+        throw error;
     }
 }
 
@@ -213,10 +287,54 @@ function rotateTimestampSelector(room) {
     }
 }
 
+// Give the current selector a limited time to choose a timestamp
+function startSelectTimer(gameCode, room) {
+    clearTimeout(room.selectTimer);
+    room.selectEndsAt = Date.now() + SELECT_DURATION_SECONDS * 1000;
+
+    const roundAtStart = room.currentMovieIndex;
+
+    room.selectTimer = setTimeout(function () {
+        // Ignore if the room is gone or the game already moved on
+        if (!rooms.has(gameCode) || room.currentMovieIndex !== roundAtStart) {
+            return;
+        }
+        handleSelectTimeout(gameCode, room);
+    }, SELECT_DURATION_SECONDS * 1000);
+}
+
+// The selector ran out of time
+function handleSelectTimeout(gameCode, room) {
+    const frameChosen =
+        room.selectedTimestamp !== null &&
+        room.selectedTimestamp !== undefined;
+
+    if (room.status !== "playing" || room.roundEnded || room.capturing || frameChosen) {
+        return;
+    }
+
+    room.selectSkips = (room.selectSkips || 0) + 1;
+
+    // Everyone had a turn and nobody chose: end the game
+    if (room.selectSkips >= getConnectedPlayers(room).length) {
+        finishGame(gameCode, room);
+        console.log(`Nobody chose a timestamp, game finished in room ${gameCode}`);
+        return;
+    }
+
+    rotateTimestampSelector(room);
+    io.to(gameCode).emit("selector-changed", {
+        selectorId: room.currentSelectorId
+    });
+    startSelectTimer(gameCode, room);
+    console.log(`Selector timed out in room ${gameCode}, new selector chosen`);
+}
+
 // End the game for everyone and stop all timers
 function finishGame(gameCode, room) {
     clearTimeout(room.roundTimer);
     clearTimeout(room.revealTimer);
+    clearTimeout(room.selectTimer);
 
     room.roundEnded = true;
     room.status = "finished";
@@ -242,6 +360,8 @@ function advanceRound(gameCode, room) {
 
     // Rotate the timestamp selector
     rotateTimestampSelector(room);
+    room.selectSkips = 0;
+    startSelectTimer(gameCode, room);
 
     // Tell everyone a new round has started
     io.to(gameCode).emit("round-started", {
@@ -306,7 +426,8 @@ function endRound(gameCode, room) {
         scores: room.players.map(p => ({
             id: p.id,
             name: p.name,
-            score: p.score
+            score: p.score,
+            connected: p.connected
         })),
         revealSeconds: REVEAL_DURATION_SECONDS
     });
@@ -684,11 +805,16 @@ app.get("/api/rooms/:gameCode", function (request, response) {
         currentSelectorName: room.players.find(
             player => player.id === room.currentSelectorId
         )?.name || null,
+        selectSecondsLeft:
+            room.status === "playing" && room.selectEndsAt
+                ? Math.max(0, Math.ceil((room.selectEndsAt - Date.now()) / 1000))
+                : null,
         players: room.players.map(player => ({
             id: player.id,
             name: player.name,
             isHost: player.isHost,
-            score: player.score
+            score: player.score,
+            connected: player.connected
         }))
     });
 });
@@ -768,6 +894,8 @@ app.post("/api/rooms/:gameCode/start", function (request, response) {
     room.currentSelectorIndex = 0;
     room.currentSelectorId = room.players[0].id;
     room.selectedTimestamp = null;
+    room.selectSkips = 0;
+    startSelectTimer(gameCode,room);
     io.to(gameCode).emit("game-started");
 
     response.json({
@@ -857,6 +985,8 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
     }
 
     room.capturing = true;
+    clearTimeout(room.selectTimer);
+    room.selectEndsAt = null;
     const currentMovie = room.movies[room.currentMovieIndex];
     console.log("Current movie:", currentMovie.title, currentMovie.year);
 
@@ -901,6 +1031,9 @@ app.post("/api/rooms/:gameCode/submit-timestamp", async function (request, respo
     }
     catch (error) {
         console.error("Capture error:", error);
+        if (room.status === "playing") {
+            startSelectTimer(gameCode, room);
+        }
         response.status(500).json({
             error: "Could not capture the frame. Try a different timestamp."
         });
@@ -1026,6 +1159,7 @@ function handleDisconnect(gameCode, playerId) {
 
         if (selectorLeftEarly) {
             rotateTimestampSelector(room);
+            startSelectTimer(gameCode, room);
             io.to(gameCode).emit("selector-changed", {
                 selectorId: room.currentSelectorId
             });
@@ -1072,9 +1206,20 @@ io.on("connection", (socket) => {
             player.connected = true;
             player.socketId = socket.id;
             clearTimeout(player.disconnectTimer);
+            // Cancel a pending "left" message, or announce the return
+            clearTimeout(player.announceTimer);
+            if (player.announced) {
+                player.announced = false;
+                io.to(code).emit("player-status-changed", {
+                    playerId: player.id,
+                    playerName: player.name,
+                    connected: true
+                });
+            }
 
             socket.data.gameCode = code;
             socket.data.playerId = playerId;
+            io.to(code).emit("players-refresh");
         }
 
         console.log(`Socket ${socket.id} joined game room ${code}`);
@@ -1101,6 +1246,18 @@ io.on("connection", (socket) => {
 
         player.connected = false;
         clearTimeout(player.disconnectTimer);
+        // Announce it only if they are still gone after 3 seconds
+        clearTimeout(player.announceTimer);
+        player.announceTimer = setTimeout(function () {
+            if (!player.connected && room.status === "playing") {
+                player.announced = true;
+                io.to(gameCode).emit("player-status-changed", {
+                    playerId: player.id,
+                    playerName: player.name,
+                    connected: false
+                });
+            }
+        }, 3000);
         player.disconnectTimer = setTimeout(function () {
             handleDisconnect(gameCode, playerId);
         }, DISCONNECT_GRACE_MS);
@@ -1141,6 +1298,7 @@ function cleanupRooms() {
         if (finishedLongAgo || tooOld) {
             clearTimeout(room.roundTimer);
             clearTimeout(room.revealTimer);
+            clearTimeout(room.selectTimer);
             deleteRoomFrames(gameCode);
             rooms.delete(gameCode);
             console.log(`Cleaned up room ${gameCode}`);
@@ -1152,4 +1310,12 @@ setInterval(cleanupRooms, CLEANUP_INTERVAL_MS);
 
 server.listen(PORT, function () {
     console.log(`Server running at http://localhost:${PORT}`);
+});
+
+// Close the shared Chrome when you stop the server (Ctrl + C)
+process.on("SIGINT", async function () {
+    if (sharedBrowser) {
+        await sharedBrowser.close().catch(function () {});
+    }
+    process.exit(0);
 });

@@ -5,6 +5,7 @@ let currentPlayerId = null;
 let hostToken = null;
 let currentSelectorId = null;
 let countdownInterval = null;
+let gameIsOver = false;
 function saveSession() {
     try {
         sessionStorage.setItem("movieGameSession", JSON.stringify({
@@ -64,6 +65,9 @@ function renderPlayerList(players) {
 
         if (player.id === currentSelectorId) {
             li.textContent += " (Selecting)";
+        }
+        if (player.connected === false){
+            li.textContent += " (Disconnected)";
         }
 
         list.appendChild(li);
@@ -161,6 +165,7 @@ socket.on("game-finished", () => {
         return;
     }
 
+    gameIsOver = true;
     clearInterval(countdownInterval);
     window.location.href = `/leaderboard.html?room=${gameCode}&player=${currentPlayerId}`;
 });
@@ -206,6 +211,60 @@ socket.on("round-started", (data) => {
     }
     // Reload the round number, selector name, and who sees the slider
     loadGameState();
+});
+
+let statusMessageTimeout = null;
+
+socket.on("player-status-changed", async (data) => {
+    // Only the game page needs this
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    // Show a short message for 4 seconds
+    const message = document.getElementById("player-status-message");
+    if (message) {
+        message.textContent = data.connected
+            ? `${data.playerName} is back.`
+            : `${data.playerName} disconnected.`;
+
+        clearTimeout(statusMessageTimeout);
+        statusMessageTimeout = setTimeout(function () {
+            message.textContent = "";
+        }, 4000);
+    }
+
+    // Refresh only the player list
+    try {
+        const response = await fetch(`/api/rooms/${gameCode}`);
+        const room = await response.json();
+
+        if (response.ok) {
+            currentSelectorId = room.currentSelectorId;
+            renderPlayerList(room.players);
+        }
+    } catch (error) {
+        console.error("Could not refresh players:", error);
+    }
+});
+
+socket.on("players-refresh", async () => {
+    // Only the game page needs this
+    if (!document.getElementById("game-round") || !gameCode) {
+        return;
+    }
+
+    try {
+        const response = await fetch(`/api/rooms/${gameCode}`);
+        const room = await response.json();
+
+        if (response.ok) {
+            currentSelectorId = room.currentSelectorId;
+            renderPlayerList(room.players);
+        }
+    } catch (error) {
+        console.error("Could not refresh players:", error);
+    }
 });
 
 const form = document.getElementById("capture-form");
@@ -381,7 +440,10 @@ async function loadGameState() {
         } else {
             selectorElement.classList.add("hidden");
         }
-
+        // Show the time left to choose a timestamp
+        if (data.selectSecondsLeft !== null && data.selectSecondsLeft !== undefined) {
+            startCountdown(data.selectSecondsLeft, "Time to choose");
+        }
         const selectorMessage = document.getElementById("selector-message");
         if (data.currentSelectorId === currentPlayerId) {
             selectorMessage.textContent = "You are selecting the timestamp!";
@@ -802,3 +864,19 @@ if (document.getElementById("movie-form")) {
         console.error("Could not restore session:", error);
     }
 }
+
+// Warn the player before they leave the game page by accident
+window.addEventListener("beforeunload", function (event) {
+    // Only the game page needs this
+    if (!document.getElementById("game-round")) {
+        return;
+    }
+
+    // Don't warn once the game is over
+    if (gameIsOver) {
+        return;
+    }
+
+    event.preventDefault();
+    event.returnValue = "";
+});
